@@ -4,7 +4,8 @@ Neural Gateway service entrypoint.
 Run locally with:
     uvicorn app.main:app --reload --port 8000
 
-Then visit http://127.0.0.1:8000/docs for interactive API docs.
+Then visit http://127.0.0.1:8000/ui for the screen, and
+http://127.0.0.1:8000/docs for interactive API docs.
 """
 
 import logging
@@ -13,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router as neural_gateway_gateway
+from app.api.ui import router as ui_router
 from app.config import CORS_ORIGINS, ROUTER_VERSION
 
 from contextlib import asynccontextmanager
@@ -69,6 +71,7 @@ app.add_middleware(
 )
 
 app.include_router(neural_gateway_gateway, tags=["neural_gateway-gateway"])
+app.include_router(ui_router)
 
 
 @app.get("/", tags=["meta"])
@@ -76,5 +79,6 @@ async def root():
     return {
         "service": "Neural Gateway",
         "version": ROUTER_VERSION,
+        "ui": "/ui",
         "docs": "/docs",
     }

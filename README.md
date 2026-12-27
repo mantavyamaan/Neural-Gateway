@@ -42,8 +42,9 @@ neural_gateway/
 │   ├── semantic_examples.json   # 6,000+ labeled prompt training examples
 │   ├── domain_examples.json     # domain embedding lookup dataset
 │   └── golden_eval.json         # 80-prompt evaluation benchmark suite
-├── demo/
-│   └── index.html               # interactive client-side web demo
+├── app/static/                  # the 3D screen that the service shows at /ui/
+├── demo/                        # the same screen as a public demo: the routing rules, all in the browser
+│   └── index.html
 ├── scripts/
 │   ├── eval_router.py           # automated 3-metric accuracy evaluation runner
 │   ├── generate_training_data.py # synthetic dataset generator script
@@ -56,7 +57,7 @@ neural_gateway/
 │   ├── test_logic.py            # every rule behind a decision, on a small made-up registry
 │   ├── test_registry.py         # how OpenRouter's list becomes the model registry
 │   └── test_hardening.py        # SLA constraint & security hardening tests
-├── frontend.py                  # Streamlit control plane & interactive dashboard
+├── frontend.py                  # shows the screen inside Streamlit
 ├── requirements.txt             # project dependencies
 ├── .env.example                 # environment variables template
 └── README.md
@@ -96,17 +97,17 @@ Because it uses `fastembed` (ONNX Runtime), it runs **entirely on the CPU** and 
 
 ## Run the Service & UI
 
-Neural Gateway now features a premium **Streamlit Frontend** with Glassmorphism design, Custom Model Allowlisting, and Stage 2 LLM execution: the Generate button carries out exactly the plan you were shown, through OpenRouter, and shows the finished answer.
+The service brings its own screen, drawn in 3D with WebGL2 and no libraries, with Custom Model Allowlisting and Stage 2 LLM execution: the Generate button carries out exactly the plan you were shown, through OpenRouter, and shows the finished answer.
 
-You need two terminals to run the full stack:
+One terminal is enough:
 
 **Terminal 1 (Backend API):**
 ```bash
 uvicorn app.main:app --reload --port 8000 // uvicorn app.main:app --reload --port 8080 if already have something running in that port
 ```
-*(Interactive Swagger docs available at **http://127.0.0.1:8000/docs**)*
+*(The screen is at **http://127.0.0.1:8000/ui/**, and interactive Swagger docs are at **http://127.0.0.1:8000/docs**)*
 
-**Terminal 2 (Frontend Dashboard):**
+**Terminal 2 (only if you prefer the screen inside Streamlit):**
 ```bash
 streamlit run frontend.py   // streamlit run frontend.py --server.port 8505   if already have something running in that port
 ```
