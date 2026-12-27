@@ -121,7 +121,10 @@ def delete_model(name: str) -> bool:
         conn = _get_connection()
         cursor = conn.execute("DELETE FROM models WHERE name = ?", (name,))
         conn.commit()
-        return cursor.rowcount > 0  # read rowcount inside the lock while cursor is valid
+        deleted = cursor.rowcount > 0  # read rowcount inside the lock while cursor is valid
+    global _model_cache
+    _model_cache = None  # invalidate cache
+    return deleted
 
 
 def add_feedback(prompt: str, correct_family: str) -> None:
@@ -137,19 +140,8 @@ def add_feedback(prompt: str, correct_family: str) -> None:
         conn.commit()
 
 
-def get_feedback_examples(limit: int = 10) -> List[Dict[str, str]]:
-    """Retrieve random or recent feedback examples to inject into the parser."""
-    with _lock:
-        conn = _get_connection()
-        # Order by random to get diverse examples in the prompt, or by id DESC for most recent
-        rows = conn.execute(
-            "SELECT prompt, correct_family FROM parser_feedback ORDER BY RANDOM() LIMIT ?", (limit,)
-        ).fetchall()
-    return [{"prompt": row[0], "correct_family": row[1]} for row in rows]
-
-
 def get_all_feedback() -> List[Dict[str, str]]:
-    """Retrieve all feedback examples to inject into the heuristic parser's dynamic vocabulary."""
+    """Every correction in the memory bank: a prompt and the kind of task that it really is."""
     with _lock:
         conn = _get_connection()
         rows = conn.execute(

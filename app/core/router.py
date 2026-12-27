@@ -388,6 +388,11 @@ def route(
     )
 
 
+# What a new belief about one kind of task is worth, in outcomes: as much as the ones that
+# every model starts with (see _build_priors in app/models/registry_builder.py).
+NEW_PRIOR_STRENGTH = 15.0
+
+
 def record_outcome(
     registry: List[Dict[str, Any]],
     model_name: str,
@@ -407,6 +412,8 @@ def record_outcome(
     """
     for model in registry:
         if model["name"] == model_name:
+            # Clamp quality_score to [0,1] to keep the Beta posterior valid
+            quality_score = max(0.0, min(1.0, quality_score))
             ev = model["evaluation"]
             ev["samples"] += 1
             ev["quality_sum"] += quality_score
@@ -424,8 +431,6 @@ def record_outcome(
             # Update family-specific and global priors once per observation.
             # Quality is a bounded soft signal, while success remains the
             # dominant outcome label.
-            # Clamp quality_score to [0,1] to keep Beta posterior valid
-            quality_score = max(0.0, min(1.0, quality_score))
             observation = 0.7 * float(bool(success)) + 0.3 * quality_score
             fam_prior = model["priors"]["task_family"].get(task_family)
             if fam_prior:
@@ -436,10 +441,13 @@ def record_outcome(
                     fam_prior["alpha"] = max(fam_prior["alpha"] * 0.95, 1.0)
                     fam_prior["beta"] = max(fam_prior["beta"] * 0.95, 1.0)
             else:
-                # Create a new family prior seeded from this first observation
+                # A new belief starts from what is known about the model overall, so that
+                # one outcome moves it a little and doesn't decide it.
+                overall = model["priors"]["global"]
+                mean = overall["alpha"] / (overall["alpha"] + overall["beta"])
                 model["priors"]["task_family"][task_family] = {
-                    "alpha": max(1.0 + observation, 1.0),
-                    "beta": max(1.0 + (1.0 - observation), 1.0),
+                    "alpha": NEW_PRIOR_STRENGTH * mean + observation,
+                    "beta": NEW_PRIOR_STRENGTH * (1.0 - mean) + 1.0 - observation,
                 }
             # Always update global prior so it stays current
             g = model["priors"].get("global")
