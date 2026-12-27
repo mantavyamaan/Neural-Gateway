@@ -57,17 +57,17 @@ SUPPORTED_FORMATS = [
     "text", "image", "pdf", "audio", "video", "spreadsheet", "presentation"
 ]
 
-# Escalation ladder: below ABSTAIN the router refuses to answer; below
-# ESCALATE it answers but flags for human review; above HIGH it proceeds
-# autonomously even on high-risk tasks. All three can be overridden per
-# deployment via env vars (defaults kept for backward compat).
+# Escalation ladder: below ABSTAIN or ESCALATE the router still returns its
+# best pick but flags it for human review (it never abstains on confidence
+# alone); above HIGH it proceeds autonomously even on high-risk tasks. All
+# three can be overridden per deployment via env vars (defaults kept for
+# backward compat).
 #
-# The default ABSTAIN threshold (0.40) assumes a multi-provider registry
-# where the top model naturally wins a large share of Thompson-Sampling
-# simulations. Narrower candidate pools (e.g. single-provider setups via
-# NEURAL_GATEWAY_ALLOWED_PROVIDERS) produce lower peak confidences because models
-# within one family score similarly — set NEURAL_GATEWAY_ABSTAIN_THRESHOLD=0.30
-# (or lower) to keep the router from abstaining on those.
+# The defaults assume a multi-provider registry where the top model naturally
+# wins a large share of Thompson-Sampling simulations. Narrower candidate
+# pools (e.g. single-provider setups via NEURAL_GATEWAY_ALLOWED_PROVIDERS)
+# produce lower peak confidences because models within one family score
+# similarly — lower the thresholds there so that fewer picks are flagged.
 def _float_env(name: str, default: float) -> float:
     raw = os.getenv(name)
     if not raw:

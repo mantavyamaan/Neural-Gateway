@@ -120,7 +120,7 @@ Next, `init_db()` makes sure the system knows what models exist. Each model entr
 | `provider` | Who runs the model (OpenAI, local, etc.). |
 | `endpoint` | The web address (or local path) used to call it. |
 
-**Important optimisation:** the registry is loaded from disk only once. The result is stored in a global cache (`_MODEL_CACHE`). Every request after the first one reads from memory instead of re-reading files — which is thousands of times faster.
+**Important optimisation:** the model list is kept in memory (`_model_cache` in `app/core/database.py`) and reused for up to 60 seconds, so most requests do not have to read the database again.
 
 ### Step 4 — The Embedding Parser (Understanding the Prompt)
 
@@ -156,7 +156,7 @@ A simple analogy: imagine shopping for a laptop. If Laptop X is both faster AND 
 
 After the frontier is built, each surviving model gets a contextual quality score — its base quality, adjusted by how well its speciality matches your prompt's embedding (from Step 4).
 
-**Optimisation note:** this step originally copied every model dictionary (`deepcopy`) inside nested loops — extremely wasteful. The optimised version mutates dictionaries in place and uses vectorised NumPy comparisons, cutting this stage from ~1.9 seconds to under 0.3 seconds.
+**Optimisation note:** the first version made a full copy (`deepcopy`) of every model's record while scoring, and compared the models pair by pair in Python loops. The current version avoids the full copies and compares all the models at once with NumPy. Section 6 shows how much time this saves.
 
 ### Step 6 — Thompson Sampling & Monte-Carlo Simulation
 
@@ -181,7 +181,7 @@ Thompson Sampling handles uncertainty by simulating many possible worlds:
 
 A simple analogy: instead of asking "which runner is faster on average?", you simulate 1,500 races where each runner has good days and bad days. The runner who wins the most races is your safest bet.
 
-**Optimisation note:** an optional early-exit was added — if the win-rate stabilises (variance drops below 0.01) before 1,500 rounds, the loop stops early, saving time with no loss of accuracy.
+**Optimisation note:** the first version ran the 1,500 rounds one by one in a Python loop. The current version draws and scores all 1,500 rounds in one go with NumPy. Every request still gets all 1,500 rounds.
 
 ### Step 7 — Confidence Estimation & Final Model Selection
 
@@ -282,15 +282,31 @@ Pure randomness would mean the same prompt could route to different models on di
 
 ## 6. Performance Optimisations
 
-| Problem | Before | After | Time Saved |
-|---|---|---|---|
-| Redundant `deepcopy` in `scoring.py` | ~1,900 full dictionary copies per request inside loops | In-place mutation; `deepcopy` import removed entirely | ~1.9 s |
-| Pareto frontier was O(N²) with copies | Double Python loop, dictionary copies | Vectorised NumPy comparison (`np.logical_and`) | 5–10× faster for 200+ models |
-| Monte-Carlo loop ran all 1,500 rounds always | Fixed-count Python `for` loop | Early exit when win-rate variance < 0.01 | ~0.3 s per request |
-| Embedding model reloaded per request | ONNX session rebuilt every call | Global singleton cache (`_PARSER`) | Warm-up cost paid once, ever |
-| Model files re-read from disk each call | JSON parsed on every request | In-memory cache (`_MODEL_CACHE`) | I/O latency ~eliminated |
+The scoring code was rewritten on 16 July 2026. Three things changed:
 
-**Bottom line:** average end-to-end latency dropped from ~2,250 ms to ~830 ms (a ~65% reduction) on the same hardware (i5-12500H, 16 GB RAM), with zero change in routing quality — the same models get picked; they just get picked much faster.
+| Part | Before | After |
+|---|---|---|
+| Copies of the model records (`scoring.py`) | A full copy (`deepcopy`) of every model's record in the quality step, and another in the utility step | No copy in the quality step, a light copy in the utility step |
+| Pareto frontier | Every pair of models compared one by one in Python loops | All pairs compared at once with NumPy |
+| Monte-Carlo simulation | 1,500 rounds run one by one, one random draw at a time | All 1,500 rounds drawn and scored in one go with NumPy |
+
+**What that saved, measured on 27 December 2026:**
+
+| What was timed | Before | After | Change |
+|---|---|---|---|
+| Scoring and picking a model, typical request | 26 ms | 4 ms | about 85% less |
+| Scoring and picking a model, all 342 models in the running | 234 ms | 49 ms | about 79% less |
+| Pareto frontier alone, 200 models | 34 ms | 6 ms | about 5× faster |
+
+**Same decisions:** the old and new code picked the same model, with the same ranking and the same confidence score, in all 500 test requests.
+
+**How it was measured:** the version from 13 July and the version from 16 July ran on the same machine (2.3 GHz Intel Xeon), with the same 342-model registry, the same scoring weights and the same made-up requests: 500 random ones for the typical case and 120 for the case with all 342 models. The times are medians, and cover the steps from filtering the models to the confidence score. They do not include reading the prompt (Step 4) or waiting for the chosen model's answer (Step 8), so they are not the time of a whole request.
+
+**Also kept in memory:**
+
+- The embedding model is loaded once and reused for every request.
+- The analysis of a prompt is remembered, so the same prompt is not analysed twice (up to 1,000 prompts).
+- The model list is reused for up to 60 seconds before it is read from the database again.
 
 ---
 
