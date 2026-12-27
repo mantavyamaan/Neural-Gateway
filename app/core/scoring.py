@@ -17,7 +17,7 @@ easy to unit test and safe to call concurrently.
 import hashlib
 import math
 
-from typing import Any, Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
@@ -77,6 +77,13 @@ TASK_FAMILY_SIGNAL_MAP: Dict[str, Dict[str, float]] = {
         "perf:audio_understanding": 0.60, "perf:summarization": 0.20,
         "perf:instruction_following": 0.20
     },
+    "extraction": {
+        "perf:json_reliability": 0.30, "perf:document_qa": 0.30,
+        "perf:instruction_following": 0.25, "perf:table_understanding": 0.15
+    },
+    "creative": {
+        "perf:creative_writing": 0.65, "perf:instruction_following": 0.35
+    },
     "image_generation": {
         "perf:image_generation": 0.90, "perf:instruction_following": 0.10
     },
@@ -135,11 +142,18 @@ def signal_value(model: Dict[str, Any], signal: str) -> float:
     return 0.5
 
 
+def _skill_fit(model: Dict[str, Any], family: str) -> Optional[float]:
+    """How good a model is at one kind of task, from 0 to 1. None for a kind that has no signals."""
+    signals = TASK_FAMILY_SIGNAL_MAP.get(family)
+    if not signals:
+        return None
+    return sum(signal_value(model, sig) * w for sig, w in signals.items())
+
+
 def family_fit(model: Dict[str, Any], task: TaskFeatures) -> float:
-    sigmap = TASK_FAMILY_SIGNAL_MAP.get(task.primary_family)
-    if not sigmap:
+    base = _skill_fit(model, task.primary_family)
+    if base is None:
         return model["domains"].get("general", 0.5)
-    base = sum(signal_value(model, sig) * w for sig, w in sigmap.items())
     domkey = DOMAIN_EXPERTISE_MAP.get(task.domain, "general")
     domfit = model["domains"].get(domkey, 0.5)
     fit = 0.75 * base + 0.25 * domfit
@@ -157,19 +171,9 @@ def family_fit(model: Dict[str, Any], task: TaskFeatures) -> float:
 
 
 def stage_fit(model: Dict[str, Any], stage_name: str, task: TaskFeatures) -> float:
-    stage_map = {
-        "domain_reasoning": lambda: model["domains"].get(DOMAIN_EXPERTISE_MAP.get(task.domain, "general"), 0.5),
-        "structured_output": lambda: model["performance"].get("json_reliability", 0.5),
-        "audio_understanding": lambda: model["performance"].get("audio_understanding", 0.5),
-        "vision_understanding": lambda: model["performance"].get("vision_understanding", 0.5),
-        "ocr": lambda: model["performance"].get("ocr", 0.5),
-        "coding": lambda: model["performance"].get("coding", 0.5),
-        "document_qa": lambda: model["performance"].get("document_qa", 0.5),
-        "summarization": lambda: model["performance"].get("summarization", 0.5),
-    }
-    if stage_name in stage_map:
-        return stage_map[stage_name]()
-    return family_fit(model, task)
+    """How good a model is at one step of a task. A task with one step is judged as a whole."""
+    fit = None if task.required_stages == [task.primary_family] else _skill_fit(model, stage_name)
+    return family_fit(model, task) if fit is None else fit
 
 
 def composite_workflow_fit(model: Dict[str, Any], task: TaskFeatures) -> float:
@@ -193,12 +197,24 @@ def risk_support(model: Dict[str, Any], task: TaskFeatures) -> float:
 # Static / runtime operational scoring
 # --------------------------------------------------------------------------
 
-def static_cost_score(model: Dict[str, Any]) -> float:
-    return model["pricing"]["relative_cost_score"]
+PRICE_CEILING = 30.0  # dollars per million tokens; anything dearer counts as this
+TYPICAL_WAIT_MS = 10_000.0
 
 
-def static_latency_score(model: Dict[str, Any]) -> float:
-    return model["ops_static"]["latency_score"]
+def cost_score(model: Dict[str, Any], task: TaskFeatures) -> float:
+    """How expensive a model is for this request, from 0 (free) to 1.
+
+    It is the average price of a token in this request. A long document with a short answer
+    is mostly input, so there the input price counts most.
+    """
+    tokens = task.estimated_tokens + task.estimated_output_tokens
+    cost = estimate_request_cost_usd(model, task.estimated_tokens, task.estimated_output_tokens)
+    return min(cost / max(tokens, 1) * 1_000_000 / PRICE_CEILING, 1.0)
+
+
+def speed_score(model: Dict[str, Any], task: TaskFeatures) -> float:
+    """How soon a model finishes this request, from 1 (at once) towards 0. Ten seconds is 0.5."""
+    return TYPICAL_WAIT_MS / (TYPICAL_WAIT_MS + estimate_request_latency_ms(model, task))
 
 
 def reliability_score(model: Dict[str, Any]) -> float:
@@ -231,8 +247,7 @@ def runtime_health_score(model: Dict[str, Any]) -> float:
 
 def effective_prior(model: Dict[str, Any], family: str) -> Tuple[float, float]:
     fam = model["priors"]["task_family"].get(family, model["priors"]["global"])
-    alpha, beta = float(fam["alpha"]), float(fam["beta"])
-    return alpha, beta
+    return float(fam["alpha"]), float(fam["beta"])
 
 
 def estimate_request_cost_usd(model: Dict[str, Any], input_tokens: int, output_tokens: int) -> float:
@@ -241,9 +256,7 @@ def estimate_request_cost_usd(model: Dict[str, Any], input_tokens: int, output_t
 
 
 def predict_output_tokens(task: TaskFeatures) -> int:
-    """Dynamic output token prediction based on task characteristics."""
-    if task.estimated_output_tokens != 1200:
-        return task.estimated_output_tokens
+    """How long the answer is likely to be, for a request that doesn't say."""
     FAMILY_BASE = {
         "coding": 1800, "agent": 2000, "reasoning": 1500,
         "mathematics": 800, "document_qa": 600, "summarization": 500,
@@ -257,17 +270,17 @@ def predict_output_tokens(task: TaskFeatures) -> int:
     if getattr(task, 'requires_json', False) or getattr(task, 'expected_output', '') == 'structured_json':
         mult *= 1.3
     input_scale = min(1.5, max(0.5, task.estimated_tokens / 500.0))
-    result = int(base * mult * min(input_scale, 2.0))
+    result = int(base * mult * input_scale)
     return max(50, min(result, 8000))
 
 
-def estimate_request_latency_ms(model: Dict[str, Any], task: TaskFeatures, n_stages: int = 1) -> float:
+def estimate_request_latency_ms(model: Dict[str, Any], task: TaskFeatures) -> float:
     """
     Estimate total end-to-end latency for a request.
 
     Formula:  Total = TTFT + Generation_Time
       - TTFT (Time To First Token): from ops_dynamic.recent_latency_ms, scaled by
-        modality and n_stages.
+        modality.
       - Generation Time: estimated_output_tokens / tokens_per_sec * 1000 ms.
         This is the dominant factor for long-form responses (code, essays, websites).
 
@@ -283,12 +296,11 @@ def estimate_request_latency_ms(model: Dict[str, Any], task: TaskFeatures, n_sta
     if "pdf" in task.input_formats and task.requires_ocr:
         modality_mult += 0.20
 
-    scaled_ttft = ttft * modality_mult * n_stages
+    scaled_ttft = ttft * modality_mult
 
     # Generation time = output tokens / throughput
-    output_tokens = predict_output_tokens(task)
-    tps = model["ops_dynamic"].get("tokens_per_sec", 80.0)  # fallback for legacy rows
-    generation_ms = (output_tokens / tps) * 1000.0
+    tps = model["ops_dynamic"].get("tokens_per_sec") or 80.0  # fallback for legacy rows
+    generation_ms = (task.estimated_output_tokens / tps) * 1000.0
 
     return float(scaled_ttft + generation_ms)
 
@@ -305,11 +317,9 @@ def beta_variance(alpha: float, beta: float) -> float:
     return (alpha * beta) / (((alpha + beta + 1e-9) ** 2) * (alpha + beta + 1.0 + 1e-9))
 
 
-def convex_combine(values: List[float], weights: List[float]) -> float:
-    total = sum(weights)
-    if total == 0:
-        return float(np.mean(values))
-    return sum(v * w for v, w in zip(values, weights)) / total
+# How much each part counts in the quality score. They add up to 1.
+QUALITY_WEIGHTS = {"global": 0.13, "family": 0.24, "family_fit": 0.20, "workflow_fit": 0.26, "domain_fit": 0.17}
+RUNTIME_SHARE = 0.24  # how much of the final score is how the model is running
 
 
 def attach_contextual_quality(
@@ -317,22 +327,26 @@ def attach_contextual_quality(
     task: TaskFeatures,
 ) -> List[Dict[str, Any]]:
     enriched = []
+    w = QUALITY_WEIGHTS
     for model in models:
         g = model["priors"]["global"]
-        global_mean = beta_mean(g["alpha"], g["beta"])
+        global_mean, global_var = beta_mean(g["alpha"], g["beta"]), beta_variance(g["alpha"], g["beta"])
         falpha, fbeta = effective_prior(model, task.primary_family)
-        fam_mean = beta_mean(falpha, fbeta)
-        fam_var = beta_variance(falpha, fbeta)
+        fam_mean, fam_var = beta_mean(falpha, fbeta), beta_variance(falpha, fbeta)
         fam_fit = family_fit(model, task)
         wf_fit = composite_workflow_fit(model, task)
         dom_fit = model["domains"].get(DOMAIN_EXPERTISE_MAP.get(task.domain, "general"), 0.5)
         rt_fit = runtime_health_score(model)
-        fr_fit = freshness_score(model)
-        contextual_mean = convex_combine(
-            [global_mean, fam_mean, fam_fit, wf_fit, dom_fit, fr_fit],
-            [0.12, 0.22, 0.18, 0.23, 0.15, 0.10]
-        )
-        runtime_adjusted_mean = 0.76 * contextual_mean + 0.24 * rt_fit
+        contextual_mean = (w["global"] * global_mean + w["family"] * fam_mean + w["family_fit"] * fam_fit
+                           + w["workflow_fit"] * wf_fit + w["domain_fit"] * dom_fit)
+        runtime_adjusted_mean = (1 - RUNTIME_SHARE) * contextual_mean + RUNTIME_SHARE * rt_fit
+        # The doubt about the score comes from the two beliefs that outcomes update. Each one
+        # only counts as far as its weight. A kind of task with no belief of its own yet uses
+        # the overall one, so then both weights rest on the same doubt.
+        if task.primary_family in model["priors"]["task_family"]:
+            belief_var = w["global"] ** 2 * global_var + w["family"] ** 2 * fam_var
+        else:
+            belief_var = (w["global"] + w["family"]) ** 2 * global_var
         model["q"] = {
             "global_mean": global_mean,
             "family_mean": fam_mean,
@@ -341,9 +355,9 @@ def attach_contextual_quality(
             "workflow_fit": wf_fit,
             "domain_fit": dom_fit,
             "runtime_fit": rt_fit,
-            "freshness_fit": fr_fit,
             "contextual_mean": contextual_mean,
             "runtime_adjusted_mean": runtime_adjusted_mean,
+            "variance": (1 - RUNTIME_SHARE) ** 2 * belief_var,
             "uncertainty": math.sqrt(max(fam_var, 1e-9)),
             "alpha": falpha,
             "beta": fbeta,
@@ -356,31 +370,26 @@ def attach_contextual_quality(
 # Pareto frontier reduction
 # --------------------------------------------------------------------------
 
-def pareto_vector(model: Dict[str, Any]) -> Tuple[float, float, float, float, float]:
+def pareto_vector(model: Dict[str, Any], task: TaskFeatures) -> Tuple[float, float, float, float, float]:
     return (
         model["q"]["runtime_adjusted_mean"],
-        -static_cost_score(model),
-        static_latency_score(model),
+        -cost_score(model, task),
+        speed_score(model, task),
         reliability_score(model),
         model["q"]["runtime_fit"],   # use cached value — avoids recomputing 8-component health score
     )
 
 
-def dominates_with_margin(v1: Tuple[float, float, float, float, float], v2: Tuple[float, float, float, float, float], eps: float = 0.02) -> bool:
-    ge_all = all(a >= b for a, b in zip(v1, v2))
-    gt_any = any(a > b + eps for a, b in zip(v1, v2))
-    return ge_all and gt_any
-
-
 def pareto_frontier(
     models: List[Dict[str, Any]],
+    task: Optional[TaskFeatures] = None,
     vectors: Optional[List[tuple]] = None,
     eps: float = 0.02,
 ) -> List[Dict[str, Any]]:
     if not models:
         return []
     if vectors is None:
-        vectors = [pareto_vector(m) for m in models]
+        vectors = [pareto_vector(m, task) for m in models]
     N = len(vectors)
     if N == 1:
         return list(models)
@@ -404,57 +413,67 @@ def pareto_frontier(
 # Utility scoring
 # --------------------------------------------------------------------------
 
-def minmax_normalize(values: List[float], lo: float = 0.0, hi: float = 1.0) -> List[float]:
-    if not values:
+# Gaps smaller than these are too small to matter, so they are not stretched to the full scale.
+MIN_SPAN, MIN_COST_SPAN = 0.05, 0.01
+
+
+def value_span(values: List[float], smallest: float = MIN_SPAN) -> float:
+    return max(max(values) - min(values), smallest) if values else smallest
+
+
+def minmax_normalize(values: List[float], smallest: float = MIN_SPAN, among: Optional[List[float]] = None) -> List[float]:
+    """Put values on a scale from 0 (the lowest) to 1 (the highest).
+
+    The ends of the scale come from `among`, which is all the values unless given.
+    """
+    among = among or values
+    if not among:
         return []
-    vmin, vmax = min(values), max(values)
-    if abs(vmax - vmin) < 1e-9:
-        mid = (lo + hi) / 2.0
-        return [mid] * len(values)
-    span = vmax - vmin
-    return [lo + (hi - lo) * (v - vmin) / span for v in values]
+    vmin, span = min(among), value_span(among, smallest)
+    return [min(max((v - vmin) / span, 0.0), 1.0) for v in values]
 
 
-def choose_effective_profile(task: TaskFeatures, requested: str) -> str:
-    if task.risk_tier in {"high", "extreme"}:  # treat extreme as high-risk routing profile
+AUTO_PROFILE = "auto"
+
+
+def choose_effective_profile(task: TaskFeatures, requested: str = AUTO_PROFILE) -> str:
+    """The set of weights to use: strict for high risk, else the caller's choice, else the task's own."""
+    if task.risk_tier in HIGH_RISK:
         return "high_risk"
-    if task.workflow_profile in WEIGHT_PROFILES:
-        return task.workflow_profile
-    # Auto-optimize for cost on trivial chat tasks
-    if (task.primary_family == "chat"
-            and task.risk_tier == "low"
-            and task.complexity == "low"
-            and not task.requires_verifier
-            and not task.requires_citations
-            and not task.requires_ocr
-            and task.expected_output != "structured_json"):
-        return "budget_first"
-    return requested if requested in WEIGHT_PROFILES else "balanced"
+    if requested in WEIGHT_PROFILES:
+        return requested
+    return task.workflow_profile if task.workflow_profile in WEIGHT_PROFILES else "balanced"
 
 
 def compute_utilities(
     models: List[Dict[str, Any]],
     task: TaskFeatures,
-    profile_name: str = "balanced",
+    profile_name: str = AUTO_PROFILE,
+    shortlist: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
+    """Score the models, best first.
+
+    Every measure is put on a scale from 0 to 1 across the `shortlist` (all the models if
+    it isn't given). A model that isn't on it is scored on the same scale, but doesn't
+    stretch it: otherwise one absurdly expensive model would make all the others look
+    equally cheap.
+    """
     profile_name = choose_effective_profile(task, profile_name)
     w = WEIGHT_PROFILES[profile_name]
+    listed = [shortlist is None or m["name"] in shortlist for m in models]
+
+    def scaled(values: List[float], smallest: float = MIN_SPAN) -> List[float]:
+        return minmax_normalize(values, smallest, [v for v, on in zip(values, listed) if on])
 
     qvals = [m["q"]["runtime_adjusted_mean"] for m in models]
-    uvals = [m["q"]["uncertainty"] for m in models]
-    cvals = [static_cost_score(m) for m in models]
-    lvals = [static_latency_score(m) for m in models]
-    rvals = [reliability_score(m) for m in models]
-    rfvals = [risk_support(m, task) for m in models]
-    rtvals = [runtime_health_score(m) for m in models]
-
-    qn = minmax_normalize(qvals)
-    un = minmax_normalize(uvals)
-    cn = minmax_normalize(cvals)
-    ln = minmax_normalize(lvals)
-    rn = minmax_normalize(rvals)
-    rfn = minmax_normalize(rfvals)
-    rtn = minmax_normalize(rtvals)
+    quality_span = value_span([v for v, on in zip(qvals, listed) if on])
+    qn = scaled(qvals)
+    un = scaled([m["q"]["uncertainty"] for m in models])
+    cn = scaled([cost_score(m, task) for m in models], MIN_COST_SPAN)
+    ln = scaled([speed_score(m, task) for m in models])
+    rn = scaled([reliability_score(m) for m in models])
+    rfn = scaled([risk_support(m, task) for m in models])
+    rtn = scaled([m["q"]["runtime_fit"] for m in models])
 
     out = []
     for model, q, u, c, l, r, rf, rt in zip(models, qn, un, cn, ln, rn, rfn, rtn):
@@ -463,7 +482,7 @@ def compute_utilities(
             w["quality"] * q
             - w["uncertainty"] * u
             - w["cost"] * c
-            + w["latency"] * l        # latency_score: higher = faster, so ADD (good signal)
+            + w["latency"] * l        # speed score: higher = faster, so ADD (good signal)
             + w["reliability"] * r
             + w["riskfit"] * rf
             + w["runtime"] * rt
@@ -477,10 +496,8 @@ def compute_utilities(
         rc = task.request_constraints
         est_latency = estimate_request_latency_ms(model, task)
         
-        # Use heuristic regressor for output length
-        pred_output = predict_output_tokens(task)
-        est_cost = estimate_request_cost_usd(model, task.estimated_tokens, pred_output)
-        
+        est_cost = estimate_request_cost_usd(model, task.estimated_tokens, task.estimated_output_tokens)
+
         sla_violation = False
         if rc.max_latency_ms is not None and est_latency > rc.max_latency_ms:
             utility -= 1000.0
@@ -492,6 +509,7 @@ def compute_utilities(
         m["u"] = {
             "profile_used": profile_name,
             "expected_utility": utility,
+            "quality_span": quality_span,
             "n_quality": q, "n_uncertainty": u, "n_cost": c,
             "n_latency": l, "n_reliability": r, "n_riskfit": rf, "n_runtime": rt,
             "est_latency_ms": est_latency,
@@ -509,7 +527,7 @@ def compute_utilities(
 def estimate_confidence(
     models: List[Dict[str, Any]],
     task: TaskFeatures,
-    profile_name: str = "balanced",
+    profile_name: str = AUTO_PROFILE,
     n_sim: int = 1500,
 ) -> Dict[str, Any]:
     if not models:
@@ -533,7 +551,7 @@ def estimate_confidence(
     n_models = len(models)
     
     means = np.array([m["q"]["runtime_adjusted_mean"] for m in models])
-    variances = np.array([max(m["q"]["family_variance"], 1e-4) for m in models])
+    variances = np.array([m["q"]["variance"] for m in models])
     
     # Vectorized mean-preserving method-of-moments for Beta parameters.
     # Clamp variance to 99.9% of max theoretical variance to guarantee commons > 0
@@ -552,23 +570,18 @@ def estimate_confidence(
     
     base_utilities = np.array([m["u"]["expected_utility"] for m in models])
     
-    # Retrieve normalised cost, latency, reliability, runtime per model so the
-    # full utility function is perturbed — not just the quality dimension.
-    n_costs = np.array([m["u"]["n_cost"] for m in models])
-    n_lats  = np.array([m["u"]["n_latency"] for m in models])
-    n_rels  = np.array([m["u"]["n_reliability"] for m in models])
-    n_rts   = np.array([m["u"]["n_runtime"] for m in models])
+    # The utility counts quality on the 0-1 scale of the models that were compared, so a
+    # drawn quality has to be put on that same scale.
+    quality_span = np.array([m["u"]["quality_span"] for m in models])
 
     # Sample noise for cost, reliability and runtime (small std dev = mild perturbation)
-    # Reduced from 0.05 to 0.01 so that a clear winner can emerge above the 30% abstain threshold.
     cost_noise = rng.normal(0.0, 0.01, size=(n_sim, n_models))
     rel_noise  = rng.normal(0.0, 0.01, size=(n_sim, n_models))
     rt_noise   = rng.normal(0.0, 0.01, size=(n_sim, n_models))
 
-    # Full perturbed utility across all 7 dimensions
     utility_matrix = (
         base_utilities
-        + w["quality"]     * (sq_matrix - means)            # quality perturbation from beta sample
+        + w["quality"]     * (sq_matrix - means) / quality_span  # quality perturbation from beta sample
         - w["cost"]        * np.clip(cost_noise, -0.2, 0.2) # cost uncertainty
         + w["reliability"] * np.clip(rel_noise,  -0.2, 0.2) # reliability uncertainty
         + w["runtime"]     * np.clip(rt_noise,   -0.2, 0.2) # runtime uncertainty

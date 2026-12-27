@@ -2,13 +2,10 @@
 Deterministic + Semantic Parsing.
 
 Splits request understanding into two independent tracks:
-  - deterministic_extract(): hard, keyword-based constraint extraction
+  - deterministic_extract(): hard, wording-based constraint extraction
     (JSON mode, function calling, web search, OCR, citations, verifier).
-  - fallback_structured_semantic_parse(): heuristic semantic classifier
-    (task family, domain, risk, workflow decomposition). This is the
-    default "parser". A real structured-output LLM parser can be plugged
-    in via `llm_parser` in parse_task_request()/route() without changing
-    any downstream stage.
+  - parse_prompt_to_semantic_struct(): the embedding parser
+    (task family, domain, risk, complexity).
 
 parse_task_request() merges artifact inspection + deterministic facts +
 semantic inference into the single canonical TaskFeatures object that the
@@ -16,15 +13,15 @@ rest of the pipeline consumes.
 """
 
 import re
-from dataclasses import asdict
-from typing import Any, Callable, Dict, List, Optional
+from dataclasses import replace
+from typing import Any, Dict, List, Optional
 
 from app.config import SUPPORTED_FORMATS
 from app.core.artifact_inspection import detect_conflicts, inspect_artifacts
-from app.core.embedding_parser import parse_prompt_to_semantic_struct
+from app.core.embedding_parser import apply_safety_overrides, parse_prompt_to_semantic_struct
 from app.core.database import get_all_feedback
+from app.core.scoring import HIGH_RISK, predict_output_tokens
 from app.models.schemas import (
-    ArtifactProfile,
     RequestConstraints,
     StructuredSemanticParse,
     TaskFeatures,
@@ -32,43 +29,55 @@ from app.models.schemas import (
 )
 
 
-def _word_match(text: str, keywords: List[str]) -> bool:
-    """Match keywords using word boundaries to avoid false positives."""
-    for kw in keywords:
-        if re.search(r'(?<!\w)' + re.escape(kw) + r'(?!\w)', text, re.IGNORECASE):
-            return True
-    return False
+# Each of these looks for an instruction, and not only for a word: "current" alone would
+# also find "electric current", and "review" would find "write a film review".
+_ASKS_FOR = {name: re.compile(pattern, re.IGNORECASE) for name, pattern in {
+    "json": r"\b(return|respond in|reply in|answer in) (valid |structured |strict )?json\b|\bjson (output|schema)\b|\bstructured json\b"
+            r"|\b(return|respond|reply|answer|output|give|provide|extract|format)\b[^.?!\n]{0,80}\b(as|in) (valid |structured |strict )?json\b",
+    "function_calling": r"\b(function|tool)[- ]call(s|ing)?\b|\bcall (a|the) (tool|function)\b|\buse (your |the )?tools\b",
+    "web_search": r"\b(latest|today|today's|news|search (the web|the internet|online))\b"
+                  r"|\bcurrent (price|weather|event|score|rate|affair|version|status|exchange|stock|temperature|president|prime minister|ceo|champion)s?\b"
+                  r"|\breal[- ]time (price|weather|score|stock|traffic|information)s?\b",
+    "ocr": r"\b(scan|scanned|extract (the )?text|read the document|ocr|handwritten|digiti[sz]e)\b",
+    "citations": r"\b(cite|citations?|bibliography)\b|\bwith (sources|references)\b"
+                 r"|\b(list|include|provide|give|add|name)( me| your| the| all)* (sources|references)\b",
+    "verifier": r"\b(verify|double-check|fact-check|compliance|audit)\b|\breview (this|these|the|my|our|all|every)\b",
+}.items()}
 
 
 def deterministic_extract(prompt: str, input_formats: List[str], estimated_tokens: int) -> Dict[str, Any]:
-    p = prompt.lower()
-    required_formats = sorted(set(input_formats) | {"text"})
+    asks = {name: bool(pattern.search(prompt)) for name, pattern in _ASKS_FOR.items()}
     return {
-        "required_formats": required_formats,
-        "requires_json": _word_match(p, ["return json", "respond in json", "json output", "json schema", "structured json"]),
-        "requires_function_calling": _word_match(p, ["tool", "function call", "call a tool", "api call", "use tools"]),
-        "requires_web_search": _word_match(p, ["latest", "today", "current", "search the web", "news", "real-time"]),
-        "requires_ocr": (
-            any(fmt in input_formats for fmt in ["pdf", "image"])
-            and _word_match(p, ["scan", "extract text", "read the document", "ocr", "handwritten", "digitize"])
-        ),
-        "requires_citations": _word_match(p, ["cite", "citations", "sources", "references", "bibliography"]),
-        "requires_verifier": _word_match(p, ["verify", "double-check", "validator", "review", "compliance", "audit"]),
+        "required_formats": sorted(set(input_formats) | {"text"}),
+        "requires_json": asks["json"],
+        "requires_function_calling": asks["function_calling"],
+        "requires_web_search": asks["web_search"],
+        "requires_ocr": asks["ocr"] and any(fmt in input_formats for fmt in ("pdf", "image")),
+        "requires_citations": asks["citations"],
+        "requires_verifier": asks["verifier"],
         "min_context_window": estimated_tokens,
     }
 
 
+_COMPLEXITY = ["low", "medium", "high"]
+
+
+def complexity_from_size(estimated_tokens: int) -> str:
+    """The least complex that a request of this length can be."""
+    return "high" if estimated_tokens > 150_000 else "medium" if estimated_tokens > 30_000 else "low"
+
+
 def infer_complexity(prompt: str, estimated_tokens: int, semantic: StructuredSemanticParse) -> str:
-    """Conservative task-complexity classification independent of token count."""
-    if estimated_tokens > 150_000:
-        return "high"
-    if estimated_tokens > 30_000:
-        return "medium"
+    """Conservative task-complexity classification, for when the parser gives none."""
+    if complexity_from_size(estimated_tokens) != "low":
+        return complexity_from_size(estimated_tokens)
 
     p = prompt.lower()
     
-    # Regex detection for magnitude and explicit advanced concepts
-    if re.search(r'\b\d+[- ]page(s)?\b', p) or re.search(r'\b\d+[- ]word(s)?\b', p) or re.search(r'\b(advanced|massive|huge|expert|in-depth)\b', p):
+    # A long piece of work (5 pages or 1,500 words and up), or an explicitly advanced one
+    amounts = re.findall(r'\b(\d[\d,]*)[- ](page|word)s?\b', p)
+    long_piece = any(int(n.replace(",", "")) >= (5 if unit == "page" else 1500) for n, unit in amounts)
+    if long_piece or re.search(r'\b(advanced|massive|huge|expert|in-depth)\b', p):
         return "high"
     high_signals = [
         "entire codebase", "architecture", "multi-file", "multiple files",
@@ -88,10 +97,7 @@ def infer_complexity(prompt: str, estimated_tokens: int, semantic: StructuredSem
     high_count = sum(signal in p for signal in high_signals)
     medium_count = sum(signal in p for signal in medium_signals)
     
-    # Fix: require 2 high signals normally, OR 1 signal if it's an inherently
-    # complex task family — the previous condition had a logically dead second
-    # clause (high_count >= 1 already covers high_count > 0, making the 'and'
-    # branch unreachable).
+    # Two strong signals, or one for a kind of task that is hard by nature
     if high_count >= 2 or (high_count >= 1 and semantic.primary_family in {"coding", "agent", "reasoning"}):
         return "high"
     if medium_count >= 2 or semantic.decomposition_needed or len(prompt) > 200:
@@ -99,26 +105,9 @@ def infer_complexity(prompt: str, estimated_tokens: int, semantic: StructuredSem
     return "low"
 
 
-def validate_structured_parse(data: StructuredSemanticParse) -> StructuredSemanticParse:
-    allowed_families = {
-        "coding", "reasoning", "mathematics", "chat", "vision",
-        "ocr", "document_qa", "summarization", "translation", "agent", "audio",
-        "video_generation", "image_generation"
-    }
-    if data.primary_family not in allowed_families:
-        raise ValueError(f"Invalid primary family: {data.primary_family}")
-    if data.risk_tier not in {"low", "medium", "high", "extreme"}:
-        raise ValueError(f"Invalid risk tier: {data.risk_tier}")
-    if data.expected_output not in {"structured_json", "free_text", "code"}:
-        raise ValueError(f"Invalid expected output: {data.expected_output}")
-    if not (0.0 <= data.ambiguity_score <= 1.0):
-        raise ValueError("Ambiguity score must be in [0, 1].")
-    return data
-
-
 def infer_workflow_profile(primary_family: str, domain: str, input_formats: List[str], prompt: str, complexity: str = "low") -> str:
     p = prompt.lower()
-    if "support" in p or domain == "customer_support":
+    if domain == "customer_support" or re.search(r"\b(customer support|support (ticket|request|case|agent)s?|help ?desk)\b", p):
         return "customer_support_summarization"
     if domain == "legal" and "contract" in p:
         return "contract_review_intake"
@@ -146,9 +135,8 @@ def parse_task_request(
     prompt: str,
     input_formats: Optional[List[str]] = None,
     estimated_tokens: int = 2000,
-    estimated_output_tokens: int = 1200,
+    estimated_output_tokens: Optional[int] = None,
     artifact_hints: Optional[List[Dict[str, Any]]] = None,
-    llm_parser: Optional[Callable] = None,
     request_constraints: Optional[RequestConstraints] = None,
     tenant_context: Optional[TenantContext] = None,
     files: Optional[List[str]] = None,
@@ -180,93 +168,54 @@ def parse_task_request(
 
     hard = deterministic_extract(prompt, input_formats, estimated_tokens)
     if not hard["requires_ocr"]:
-        for a in artifacts:
-            if a.format in {"pdf", "image"} and (a.scan_likelihood or 0) >= 0.6:
-                hard["requires_ocr"] = True
-                break
+        hard["requires_ocr"] = any(a.format in {"pdf", "image"} and (a.scan_likelihood or 0) >= 0.6 for a in artifacts)
 
-    # Check memory bank first
-    feedback_examples = get_all_feedback()
-    soft = None
-    for ex in feedback_examples:
-        if ex["prompt"].lower() == prompt.lower():  # exact match only — prevent dangerously broad substring hits
-            primary = ex["correct_family"]
-            soft = StructuredSemanticParse(
-                primary_family=primary,
-                secondary_families=[],
-                required_stages=[primary],
-                workflow_graph=[{
-                    "stage_id": 1,
-                    "stage_name": primary,
-                    "depends_on": [],
-                    "fallbacks_prepared": True,
-                }],
-                domain="general",
-                risk_tier="low",
-                risk_type="standard",
-                expected_output="free_text",
-                ambiguity_score=0.10,
-                actionability="advisory",
-                document_type="generic",
-                decomposition_needed=False,
-                needs_verification=False,
-                parser_confidence=0.99,
-                reason_summary=f"Routed via Heuristic Parser (Learned from Memory Bank). Matched historical correction: '{ex['prompt']}'."
-            )
-            break
-            
-    if soft is None:
-        soft = parse_prompt_to_semantic_struct(prompt)
-        
-        # Family alias normalization: map non-canonical names to valid schema values
-        FAMILY_ALIASES = {
-            "math": "mathematics",
-            "general": "chat",       # 'general' is not a valid family
-            "extraction": "extraction",
-            "creative_writing": "creative",
-            "agentic": "agent",
-        }
-        if soft.primary_family in FAMILY_ALIASES:
-            soft.primary_family = FAMILY_ALIASES[soft.primary_family]
-        
-        # Populate stages and graph if missing
-        required_stages = soft.required_stages if soft.required_stages else [soft.primary_family]
-        if soft.primary_family == "ocr" and "document_qa" not in required_stages:
-            required_stages.append("document_qa")
-        
-        if not soft.workflow_graph:
-            workflow_graph = []
-            for i, stage in enumerate(required_stages):
-                workflow_graph.append({
-                    "stage_id": i + 1,
-                    "stage_name": stage,
-                    "depends_on": [] if i == 0 else [i],
-                })
-            soft.workflow_graph = workflow_graph
-            soft.required_stages = required_stages
+    soft = parse_prompt_to_semantic_struct(prompt)
 
+    # Family alias normalization: map non-canonical names to valid schema values
+    FAMILY_ALIASES = {
+        "math": "mathematics",
+        "general": "chat",       # 'general' is not a valid family
+        "creative_writing": "creative",
+        "agentic": "agent",
+    }
+    soft.primary_family = FAMILY_ALIASES.get(soft.primary_family, soft.primary_family)
+
+    # A correction from the memory bank says which kind of task this exact prompt is. What
+    # the parser found out about its domain, risk and complexity still holds.
+    correction = next((ex["correct_family"] for ex in get_all_feedback()
+                       if ex["prompt"].strip().lower() == prompt.strip().lower()), None)
+    if correction:
+        soft.primary_family = correction
+        soft.parser_confidence = 0.99
+
+    # Populate stages and graph if missing
+    if not soft.required_stages:
+        soft.required_stages = [soft.primary_family]
+    if soft.primary_family == "ocr" and "document_qa" not in soft.required_stages:
+        soft.required_stages.append("document_qa")
 
     # ---- Topic-driven domain/document override ----
     from app.core.domain_classifier import classify_domain, RISK_METADATA, LEARNED_DOMAIN_CONFIDENCE_THRESHOLD
     
-    inferred_domain, conf = classify_domain(prompt)
-    if inferred_domain and conf >= LEARNED_DOMAIN_CONFIDENCE_THRESHOLD:
-        if soft.domain in ("general", "generic") or soft.domain is None:
+    # What an attached file turns out to be comes first, the most sensitive file before the
+    # others: a contract stays a contract when the prompt calls it a project document.
+    topic_to_domain = {
+        "legal_contract": ("legal", "high", "regulated_advice", "contract"),
+        "financial_document": ("finance", "high", "regulated_advice", "financial_document"),
+        "medical_record": ("medical", "high", "regulated_advice", "medical_record"),
+        "security_report": ("security", "high", "security_sensitive", "security_report"),
+        "research_paper": ("research", "low", "standard", "research_paper"),
+        "support_record": ("customer_support", "low", "standard", "support_record"),
+    }
+    found = [topic_to_domain[a.inferred_topic] for a in artifacts if a.inferred_topic in topic_to_domain]
+    if found and soft.domain == "general":
+        soft.domain, soft.risk_tier, soft.risk_type, soft.document_type = max(found, key=lambda t: t[1] == "high")
+
+    if soft.domain in ("general", None):
+        inferred_domain, conf = classify_domain(prompt)
+        if inferred_domain and conf >= LEARNED_DOMAIN_CONFIDENCE_THRESHOLD:
             soft.domain = inferred_domain
-    else:
-        inferred_topics = [a.inferred_topic for a in artifacts if a.inferred_topic]
-        if inferred_topics and soft.domain == "general":
-            topic_to_domain = {
-                "legal_contract": ("legal", "high", "regulated_advice", "contract"),
-                "financial_document": ("finance", "high", "regulated_advice", "financial_document"),
-                "medical_record": ("medical", "high", "regulated_advice", "medical_record"),
-                "security_report": ("security", "high", "security_sensitive", "security_report"),
-                "research_paper": ("research", "low", "standard", "research_paper"),
-                "support_record": ("customer_support", "low", "standard", "support_record"),
-            }
-            topic = inferred_topics[0]
-            if topic in topic_to_domain:
-                soft.domain, soft.risk_tier, soft.risk_type, soft.document_type = topic_to_domain[topic]
 
     if soft.domain in RISK_METADATA:
         rt, rtype, dtype = RISK_METADATA[soft.domain]
@@ -279,15 +228,17 @@ def parse_task_request(
     if soft.domain == "software":
         soft.domain = "general"
 
-    if getattr(soft, "complexity", None) and soft.complexity != "unknown":
-        complexity = soft.complexity
-    else:
+    complexity = soft.complexity
+    if complexity not in _COMPLEXITY:
         complexity = infer_complexity(prompt, estimated_tokens, soft)
-        
+    complexity = max(complexity, complexity_from_size(estimated_tokens), key=_COMPLEXITY.index)
+
     if "audio" in input_formats:
         soft.primary_family = "audio"
         if "audio" not in soft.required_stages:
             soft.required_stages.insert(0, "audio")
+    soft.workflow_graph = [{"stage_id": i, "stage_name": stage, "depends_on": [i - 1] if i > 1 else []}
+                           for i, stage in enumerate(soft.required_stages, 1)]
 
     # Only escalate risk for complex tasks in already safety-sensitive domains
     # (prevents coding/math tasks from being falsely escalated to high risk)
@@ -305,24 +256,31 @@ def parse_task_request(
             and soft.risk_type not in {"regulated_advice", "security_sensitive", "pii_sensitive"}):
         soft.risk_tier = "low"
 
-        
+    # The safety rules have the last word: none of the steps above may undo them.
+    apply_safety_overrides(prompt, soft)
+
+    # Code that produces JSON is still an answer in code, so there only the setting counts.
+    requires_json = rc.require_json or (hard["requires_json"] and soft.primary_family != "coding")
+    if requires_json:
+        soft.expected_output = "structured_json"
+
     workflow_profile = infer_workflow_profile(soft.primary_family, soft.domain, input_formats, prompt, complexity)
     requires_verifier = (
         hard["requires_verifier"]
         or soft.needs_verification
-        or soft.risk_tier in {"high", "extreme"}
+        or soft.risk_tier in HIGH_RISK
         or rc.mandatory_verifier
     )
-    safety_sensitive = soft.risk_tier == "high" or soft.risk_type in {"regulated_advice", "security_sensitive"}
+    safety_sensitive = soft.risk_tier in HIGH_RISK or soft.risk_type in {"regulated_advice", "security_sensitive"}
     if rc.no_web_access and rc.require_web_search:
         raise ValueError("Contradictory constraints: no_web_access and require_web_search cannot both be true.")
     if rc.no_web_access:
         hard["requires_web_search"] = False
-    return TaskFeatures(
+    task = TaskFeatures(
         raw_prompt=prompt,
         input_formats=sorted(set(input_formats) | {"text"}),
         estimated_tokens=estimated_tokens,
-        estimated_output_tokens=estimated_output_tokens,
+        estimated_output_tokens=estimated_output_tokens or 0,
         artifacts=artifacts,
         primary_family=soft.primary_family,
         secondary_families=soft.secondary_families,
@@ -333,7 +291,7 @@ def parse_task_request(
         risk_tier=soft.risk_tier,
         risk_type=soft.risk_type,
         required_formats=hard["required_formats"],
-        requires_json=hard["requires_json"] or rc.require_json,
+        requires_json=requires_json,
         requires_function_calling=hard["requires_function_calling"],
         requires_web_search=hard["requires_web_search"] or rc.require_web_search,
         requires_ocr=hard["requires_ocr"] or rc.require_ocr,
@@ -357,3 +315,11 @@ def parse_task_request(
         request_constraints=rc,
         tenant_context=tc,
     )
+    if estimated_output_tokens is None:
+        task.estimated_output_tokens = predict_output_tokens(task)
+    task.min_context_window += task.estimated_output_tokens  # the answer has to fit in as well
+    if rc.max_price_per_million_usd is not None:
+        tokens = task.estimated_tokens + task.estimated_output_tokens
+        most = rc.max_price_per_million_usd * tokens / 1_000_000
+        task.request_constraints = replace(rc, max_cost_usd=min(most, rc.max_cost_usd) if rc.max_cost_usd is not None else most)
+    return task

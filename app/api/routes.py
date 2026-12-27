@@ -51,6 +51,7 @@ from app.core.execution import ModelUnavailable, NoAnswer, execute_plan
 from app.core.formatting import format_decision_summary
 from app.core.request_content import build_messages
 from app.core.router import record_outcome, route
+from app.core.scoring import HIGH_RISK
 from app.core.database import get_all_models, get_model, upsert_model, delete_model, add_feedback
 from app.models.schemas import RequestConstraints, TenantContext
 import httpx
@@ -223,8 +224,7 @@ async def execute_route_proxy(payload: ExecuteRequest, x_openrouter_key: str = H
     if decision.abstain or not plan:
         raise HTTPException(status_code=400, detail="Router abstained or no plan generated.")
 
-    constraints = _to_request_constraints(routed.request.request_constraints)
-    as_json = bool(decision.decision_record.get("task_summary", {}).get("requires_json"))
+    as_json = bool(decision.decision_record["task_summary"].get("requires_json"))
     messages = await anyio.to_thread.run_sync(lambda: build_messages(routed.request.prompt, routed.artifacts, as_json))
 
     async with httpx.AsyncClient(timeout=120.0) as client:
@@ -255,7 +255,7 @@ async def execute_route_proxy(payload: ExecuteRequest, x_openrouter_key: str = H
         options: Dict[str, Any] = {}
         if as_json:
             options["response_format"] = {"type": "json_object"}
-        if constraints.require_web_search:
+        if decision.decision_record["task_summary"].get("requires_web_search"):
             options["plugins"] = [{"id": "web"}]
 
         try:
@@ -340,6 +340,11 @@ async def delete_model_route(name: str, _: None = Depends(_require_admin)) -> No
 async def health_check():
     return {"status": "ok", "registry_models": len(get_all_models())}
 
+# What kind of risk a domain brings, for examples that only name the domain.
+_RISK_TYPES = {"medical": "regulated_advice", "legal": "regulated_advice", "finance": "regulated_advice",
+               "security": "security_sensitive", "hrm": "pii_sensitive", "accounts": "operational"}
+
+
 @router.post("/train_parser", tags=["neural_gateway-gateway"])
 async def train_parser(payload: TrainParserRequest, background_tasks: BackgroundTasks):
     try:
@@ -353,11 +358,11 @@ async def train_parser(payload: TrainParserRequest, background_tasks: Background
             "domain": payload.domain,
             "risk_tier": payload.risk_tier,
             "complexity": payload.complexity,
-            "risk_type": "standard",
-            "expected_output": "free_text",
+            "risk_type": _RISK_TYPES.get(payload.domain, "standard"),
+            "expected_output": "code" if payload.primary_family == "coding" else "free_text",
             "document_type": "generic",
             "decomposition_needed": False,
-            "needs_verification": False
+            "needs_verification": payload.risk_tier in HIGH_RISK
         }
         
         def _add():

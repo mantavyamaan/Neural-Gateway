@@ -30,6 +30,10 @@ class RequestConstraintsIn(StrictModel):
     no_open_weight: bool = False
     required_region: Optional[str] = None
     max_cost_usd: Optional[float] = Field(default=None, ge=0)
+    max_price_per_million_usd: Optional[float] = Field(
+        default=None, ge=0,
+        description="The cost limit as a price: dollars per million tokens, over the input and the expected answer.",
+    )
     max_latency_ms: Optional[float] = Field(default=None, ge=0)
     mandatory_verifier: bool = False
     no_web_access: bool = False
@@ -56,7 +60,10 @@ class RouteRequest(StrictModel):
         description="Modalities present, e.g. ['pdf','text']. Ignored if `files` is set.",
     )
     estimated_tokens: int = Field(default=2000, ge=1, le=2_000_000)
-    estimated_output_tokens: int = Field(default=1200, ge=1, le=500_000)
+    estimated_output_tokens: Optional[int] = Field(
+        default=None, ge=1, le=500_000,
+        description="How long the answer will be. Estimated from the kind of task if it is left out.",
+    )
     artifact_hints: Optional[List[Dict[str, Any]]] = Field(
         default=None,
         description="Ground-truth overrides per format, e.g. [{'format':'pdf','page_count':45}].",
@@ -71,13 +78,11 @@ class RouteRequest(StrictModel):
         default=None,
         description="IDs of files uploaded to POST /artifacts.",
     )
-    profile_name: str = "balanced"
-    shadow_model: Optional[str] = None
-    execute_answer: bool = False
-    parser_mode: str = Field(
+    profile_name: str = Field(
         default="auto",
-        description="Parser strictness: 'auto', 'heuristic_strict', or 'ollama_strict'."
+        description="Which weights to use: 'auto' lets the kind of task decide. High-risk tasks always use 'high_risk'.",
     )
+    shadow_model: Optional[str] = None
 
     model_config = ConfigDict(
         extra="forbid",
@@ -87,7 +92,7 @@ class RouteRequest(StrictModel):
                 "input_formats": ["text"],
                 "estimated_tokens": 3000,
                 "estimated_output_tokens": 4000,
-                "profile_name": "balanced",
+                "profile_name": "auto",
             }
         },
     )

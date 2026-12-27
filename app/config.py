@@ -57,17 +57,11 @@ SUPPORTED_FORMATS = [
     "text", "image", "pdf", "audio", "video", "spreadsheet", "presentation"
 ]
 
-# Escalation ladder: below ABSTAIN or ESCALATE the router still returns its
-# best pick but flags it for human review (it never abstains on confidence
-# alone); above HIGH it proceeds autonomously even on high-risk tasks. All
-# three can be overridden per deployment via env vars (defaults kept for
-# backward compat).
+# When a pick is flagged for a person to check. The router never abstains on low
+# confidence alone: it still returns its best pick. Both can be changed with env vars.
 #
-# The defaults assume a multi-provider registry where the top model naturally
-# wins a large share of Thompson-Sampling simulations. Narrower candidate
-# pools (e.g. single-provider setups via NEURAL_GATEWAY_ALLOWED_PROVIDERS)
-# produce lower peak confidences because models within one family score
-# similarly — lower the thresholds there so that fewer picks are flagged.
+# Confidence is the share of simulated rounds that the pick wins, so it is lower when
+# many models are close to each other.
 def _float_env(name: str, default: float) -> float:
     raw = os.getenv(name)
     if not raw:
@@ -85,7 +79,6 @@ def _bool_env(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-CONFIDENCE_ABSTAIN_THRESHOLD = _float_env("NEURAL_GATEWAY_ABSTAIN_THRESHOLD", 0.40)
 CONFIDENCE_ESCALATE_THRESHOLD = _float_env("NEURAL_GATEWAY_ESCALATE_THRESHOLD", 0.55)
 CONFIDENCE_HIGH_THRESHOLD = _float_env("NEURAL_GATEWAY_HIGH_THRESHOLD", 0.75)
 PARSER_ESCALATE_THRESHOLD = _float_env("NEURAL_GATEWAY_PARSER_ESCALATE_THRESHOLD", 0.65)

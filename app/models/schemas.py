@@ -8,7 +8,7 @@ converts to/from these dataclasses at the boundary.
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 
 # --------------------------------------------------------------------------
@@ -51,6 +51,7 @@ class RequestConstraints:
     no_open_weight: bool = False
     required_region: Optional[str] = None
     max_cost_usd: Optional[float] = None
+    max_price_per_million_usd: Optional[float] = None  # the same limit, as a price per million tokens
     max_latency_ms: Optional[float] = None
     mandatory_verifier: bool = False
     no_web_access: bool = False
@@ -211,5 +212,3 @@ class RoutingDecision:
     escalate_to_human: bool
     decision_record: Dict[str, Any]
 
-
-LLMParserCallable = Callable[..., "StructuredSemanticParse"]

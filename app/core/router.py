@@ -15,10 +15,9 @@ import json
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from app.config import (
-    CONFIDENCE_ABSTAIN_THRESHOLD,
     CONFIDENCE_ESCALATE_THRESHOLD,
     CONFIDENCE_HIGH_THRESHOLD,
     PARSER_ESCALATE_THRESHOLD,
@@ -30,9 +29,15 @@ from app.core.planning import (
     choose_verifier_models,
     generate_multi_stage_plan,
     generate_single_model_plan,
+    limits,
+    plan_quality,
+    within_limits,
 )
 from app.core.policy import apply_policy_to_models, evaluate_policy
 from app.core.scoring import (
+    AUTO_PROFILE,
+    HIGH_RISK,
+    WEIGHT_PROFILES,
     attach_contextual_quality,
     choose_effective_profile,
     compute_utilities,
@@ -41,23 +46,29 @@ from app.core.scoring import (
 )
 from app.core.semantic_parser import parse_task_request
 from app.core.database import get_all_models
-from app.models.schemas import RequestConstraints, RoutingDecision, TenantContext
+from app.models.schemas import RequestConstraints, RoutingDecision, TaskFeatures, TenantContext
 
 
 def route(
     prompt: str,
     input_formats: Optional[List[str]] = None,
     estimated_tokens: int = 2000,
-    estimated_output_tokens: int = 1200,
+    estimated_output_tokens: Optional[int] = None,
     artifact_hints: Optional[List[Dict[str, Any]]] = None,
     request_constraints: Optional[RequestConstraints] = None,
     tenant_context: Optional[TenantContext] = None,
     files: Optional[List[str]] = None,
-    profile_name: str = "balanced",
+    profile_name: str = AUTO_PROFILE,
     registry: Optional[List[Dict[str, Any]]] = None,
     shadow_model: Optional[str] = None,
 ) -> RoutingDecision:
-    """Main entry point for the Neural Gateway. Returns a complete RoutingDecision."""
+    """Main entry point for the Neural Gateway. Returns a complete RoutingDecision.
+
+    `profile_name` is one of WEIGHT_PROFILES, or "auto" to let the kind of task decide.
+    Without `estimated_output_tokens`, the length of the answer is estimated from the task.
+    """
+    if profile_name != AUTO_PROFILE and profile_name not in WEIGHT_PROFILES:
+        raise ValueError(f"Unknown profile '{profile_name}'. Use one of: {', '.join([AUTO_PROFILE, *WEIGHT_PROFILES])}.")
     start_time = time.time()
     decision_id = str(uuid.uuid4())
     registry = registry if registry is not None else get_all_models()
@@ -74,6 +85,14 @@ def route(
         files=files,
     )
 
+    # The size and the limits that the decision was made with, for whoever reads the record
+    sizes = {
+        "estimated_tokens": task.estimated_tokens,
+        "estimated_output_tokens": task.estimated_output_tokens,
+        "max_cost_usd": task.request_constraints.max_cost_usd,
+        "max_latency_ms": task.request_constraints.max_latency_ms,
+    }
+
     # ---- 3. Feasibility filtering ----
     feasible, feasibility_reasons = feasibility_filter(task, registry)
     if not feasible:
@@ -83,6 +102,7 @@ def route(
                 "decision_id": decision_id,
                 "status": "no_feasible_models",
                 "feasibility_reasons": feasibility_reasons,
+                "limits": sizes,
                 "task_summary": {
                     "primary_family": task.primary_family,
                     "domain": task.domain,
@@ -130,7 +150,7 @@ def route(
     enriched = attach_contextual_quality(gated, task)
 
     # ---- 6. Pareto reduction (with top-3 floor) ----
-    frontier = pareto_frontier(enriched, eps=0.02)
+    frontier = pareto_frontier(enriched, task, eps=0.02)
     if len(frontier) < 3 and len(enriched) >= 3:
         # Use name-based lookup — avoids fragile dict identity comparison
         # (compute_utilities does model.copy() so object identity may differ)
@@ -141,8 +161,8 @@ def route(
 
     # ---- 7. Utility scoring ----
     effective_profile = choose_effective_profile(task, profile_name)
-    all_scored = compute_utilities(enriched, task, effective_profile)
     frontier_names = {m["name"] for m in frontier}
+    all_scored = compute_utilities(enriched, task, effective_profile, shortlist=frontier_names)
     scored = [m for m in all_scored if m["name"] in frontier_names]
 
     # ---- 8. Confidence estimation ----
@@ -175,40 +195,24 @@ def route(
     confidence_data["selected_margin"] = selected_margin
     fallback_models = [m for m in scored if m["name"] != primary_model["name"]][:3]
 
-    # ---- Cascade Routing ----
-    is_coding = (task.primary_family == "coding" or "coding" in task.secondary_families)
-    is_json = task.requires_json
+    # ---- Cascade routing ----
+    # An easy, low-risk task tries a small model first, with the pick behind it. The
+    # confidence stays the one of the pick: it says how sure the router is about its best model.
     cascade_strategy = None
-    if task.complexity == "low" and task.risk_tier == "low":
-        cheap_candidates = ["gemini-2.5-flash", "llama-3.1-8b", "llama-3.2-3b"]
-        cheap_models = [m for m in all_scored if any(c in m["name"].lower() for c in cheap_candidates)]
-        if cheap_models:
-            # Only set cascade when a cheap model actually exists in the registry
-            if is_coding:
-                cascade_strategy = "ast_execution"
-            elif is_json:
-                cascade_strategy = "json_schema"
-            else:
-                cascade_strategy = "non_empty"
-                
-            primary_model = cheap_models[0]
-            # Cascade routing: cheap model selected for low-complexity task with fallback safety net
-            selected_win_probability = max(0.70, confidence_data["win_probabilities"].get(primary_model["name"], 0.7))
-            confidence_data["selected_model"] = primary_model["name"]
-            confidence_data["selected_confidence"] = selected_win_probability
-            
-            other_probs = [
-                p for name, p in confidence_data["win_probabilities"].items()
-                if name != primary_model["name"]
-            ]
-            confidence_data["selected_margin"] = selected_win_probability - max(other_probs, default=0.0)
-            fallback_models = [m for m in all_scored if m["name"] != primary_model["name"]][:3]
+    pick = primary_model
+    cheap = _cheap_first(all_scored, pick, task)
+    backups = _cascade_backups(cheap, [pick, *fallback_models], task) if cheap else []
+    if backups:
+        cascade_strategy = ("ast_execution" if task.primary_family == "coding"
+                            else "json_schema" if task.requires_json else "non_empty")
+        primary_model, fallback_models = cheap, backups
 
     # ---- Verifier planning ----
     verifier_models = choose_verifier_models(
         all_models=gated,
         verifier_types=policy.require_verifier_types,
         selected_model_name=primary_model["name"],
+        task=task,
         max_verifiers=2,
     )
 
@@ -225,24 +229,28 @@ def route(
             verifier_models=verifier_models, policy=policy,
             profile_name=effective_profile,
         )
-        if multi_plan and multi_plan.expected_quality >= single_plan.expected_quality + 0.03:
+        # Compare both plans on the same thing: how good they are at each step.
+        alone = plan_quality([primary_model] * len(task.required_stages), task)
+        if (multi_plan and within_limits(multi_plan, task)
+                and multi_plan.explanation["stage_quality"] >= alone + 0.03):
             plan = multi_plan
 
-    # A cascade tries one cheap model first, so it only fits a plan with one model.
-    if cascade_strategy and plan is single_plan:
+    if cascade_strategy:
         plan.plan_type = "cascade"
         plan.verification_strategy = cascade_strategy
-        plan.explanation["cascade_note"] = "Cascade routing triggered: using cheap model with verification."
+        plan.explanation["cascade_note"] = (
+            f"{primary_model['name']} is tried first because it costs less. If its answer fails the check, "
+            f"{fallback_models[0]['name']} answers. The confidence is about {pick['name']}, the best-scoring model.")
 
-    # A verifier or sequential multi-stage plan can push the end-to-end cost
-    # and latency beyond constraints even if each individual model passed
-    # feasibility. Never return an executable plan that breaks its SLA.
+    # Reviews are left out of a plan when they don't fit in its limits. If a rule asked for
+    # them, a person has to look instead.
+    review_missing = bool(policy.require_verifier_types) and not plan.verifier_models
+    if review_missing:
+        plan.explanation["review_note"] = "No review fits in the limits of this request, so a person should check the answer."
+
+    # Never return an executable plan that breaks its hard limits.
     rc = task.request_constraints
-    plan_breaks_sla = (
-        (rc.max_cost_usd is not None and plan.expected_cost_usd > rc.max_cost_usd)
-        or (rc.max_latency_ms is not None and plan.expected_latency_ms > rc.max_latency_ms)
-    )
-    if plan_breaks_sla:
+    if not within_limits(plan, task):
         return RoutingDecision(
             selected_plan=None,
             abstain=True,
@@ -262,37 +270,27 @@ def route(
                     "expected_cost_usd": plan.expected_cost_usd,
                     "expected_latency_ms": plan.expected_latency_ms,
                     "max_cost_usd": rc.max_cost_usd,
+                    "budget_remaining_usd": task.tenant_context.budget_remaining_usd,
                     "max_latency_ms": rc.max_latency_ms,
                 },
             },
         )
 
-    # ---- 10. Abstention and escalation ladder ----
-    abstain = False
-    escalate = policy.must_escalate
-    
-    # Dynamic confidence scaling for registries:
-    # When N models are evaluated, Thompson win probability dilutes to ~1/N per candidate.
-    # Require winner to beat random chance (1/N) by 1.2x, capped at CONFIDENCE_ABSTAIN_THRESHOLD.
-    n_candidates = max(1, len(scored))
-    dynamic_threshold = min(CONFIDENCE_ABSTAIN_THRESHOLD, 1.2 / n_candidates)
-    minimum_confidence = max(dynamic_threshold, task.request_constraints.min_confidence)
-    
-    # Low confidence flags escalation for human review/observability, but per explicit directive,
-    # the router NEVER abstains due to low confidence — it always returns the best generated execution plan.
-    if selected_win_probability < minimum_confidence:
-        escalate = True
-    elif selected_win_probability < CONFIDENCE_ESCALATE_THRESHOLD:
-        escalate = True
-    if task.parser_confidence < PARSER_ESCALATE_THRESHOLD:
-        escalate = True
-    if task.risk_tier == "high" and selected_win_probability < CONFIDENCE_HIGH_THRESHOLD:
-        escalate = True
+    # ---- 10. When to ask a person ----
+    # Low confidence only flags the pick. The router never abstains because of it.
+    # A cascade is an easy, low-risk task that starts with a small model on purpose, and has
+    # its answer checked with a better model behind it. So there only the caller's own limit counts.
+    needed = 0.0 if plan.plan_type == "cascade" else CONFIDENCE_ESCALATE_THRESHOLD
+    if task.risk_tier in HIGH_RISK:
+        needed = max(needed, CONFIDENCE_HIGH_THRESHOLD)
+    needed = max(needed, task.request_constraints.min_confidence)
+    escalate = (policy.must_escalate or review_missing or selected_win_probability < needed
+                or task.parser_confidence < PARSER_ESCALATE_THRESHOLD)
 
     # ---- Shadow routing hook ----
     shadow_info = None
     if shadow_model:
-        shadow_candidates = [m for m in scored if m["name"] == shadow_model]
+        shadow_candidates = [m for m in all_scored if m["name"] == shadow_model]
         if shadow_candidates:
             shadow_info = {
                 "shadow_model": shadow_model,
@@ -304,7 +302,7 @@ def route(
     elapsed_ms = (time.time() - start_time) * 1000
     decision_record = {
         "decision_id": decision_id,
-        "status": "routed" if not abstain else "abstained",
+        "status": "routed",
         "router_version": ROUTER_VERSION,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "elapsed_ms": elapsed_ms,
@@ -331,6 +329,7 @@ def route(
             "ambiguity_score": task.ambiguity_score,
             "decomposition_needed": task.decomposition_needed,
         },
+        "limits": sizes,
         "pipeline_trace": {
             "registry_models": len(registry),
             "feasible_after_filter": len(feasible),
@@ -346,14 +345,14 @@ def route(
         "confidence": {
             "top_confidence": selected_win_probability,
             "margin": selected_margin,
-            "winning_model": primary_model["name"],
+            "winning_model": pick["name"],
             "win_probabilities": confidence_data["win_probabilities"],
-            "min_confidence_threshold": task.request_constraints.min_confidence,
+            "min_confidence_threshold": needed,
         },
-        "selected_plan_id": plan.plan_id if plan else None,
-        "selected_plan_type": plan.plan_type if plan else None,
+        "selected_plan_id": plan.plan_id,
+        "selected_plan_type": plan.plan_type,
         "escalate_to_human": escalate,
-        "abstain": abstain,
+        "abstain": False,
         "shadow_routing": shadow_info,
         "observability": {
             "routing_latency_ms": elapsed_ms,
@@ -381,11 +380,34 @@ def route(
     decision_record["reproducibility_hash"] = hashlib.sha256(hash_input.encode()).hexdigest()[:24]
 
     return RoutingDecision(
-        selected_plan=plan if not abstain else None,  # never expose a plan when abstaining
-        abstain=abstain,
+        selected_plan=plan,
+        abstain=False,
         escalate_to_human=escalate,
         decision_record=decision_record,
     )
+
+
+# Small models that are good enough to try first on an easy task.
+CHEAP_FIRST = ("gemini-2.5-flash", "llama-3.1-8b", "llama-3.2-3b")
+
+
+def _cost(model: Dict[str, Any]) -> float:
+    return model["u"]["est_cost_usd"]
+
+
+def _cheap_first(models: List[Dict[str, Any]], pick: Dict[str, Any], task: TaskFeatures) -> Optional[Dict[str, Any]]:
+    """The small model to try before the pick, or None if there is nothing to gain from it."""
+    if task.complexity != "low" or task.risk_tier != "low" or len(task.required_stages) > 1:
+        return None
+    small = [m for m in models if any(c in m["name"].lower() for c in CHEAP_FIRST) and _cost(m) < _cost(pick)]
+    return small[0] if small else None
+
+
+def _cascade_backups(cheap: Dict[str, Any], others: List[Dict[str, Any]], task: TaskFeatures) -> List[Dict[str, Any]]:
+    """Up to three backups that still fit in the limits after the small model has had its try."""
+    max_cost, max_latency = limits(task)
+    return [m for m in others if m["name"] != cheap["name"] and _cost(cheap) + _cost(m) <= max_cost
+            and cheap["u"]["est_latency_ms"] + m["u"]["est_latency_ms"] <= max_latency][:3]
 
 
 # What a new belief about one kind of task is worth, in outcomes: as much as the ones that
