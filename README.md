@@ -2,7 +2,7 @@
 
 > **🌐 [Try the Live Demo →](https://mantavyamaan.github.io/Neural-Gateway/demo)**
 
-It is a complete, end-to-end AI agent and neural routing gateway, exposed as a FastAPI service. Neural Gateway decides *which model or execution plan* should handle a request, taking into account task requirements, governance policy, runtime health, cost, latency, uncertainty, and SLAs. It then acts as an intelligent proxy to actively generate and stream the final response directly back to the user.
+It is a complete, end-to-end AI agent and neural routing gateway, exposed as a FastAPI service. Neural Gateway decides *which model or execution plan* should handle a request, taking into account task requirements, governance policy, runtime health, cost, latency, uncertainty, and SLAs. It then carries out that plan through OpenRouter and returns the finished answer.
 
 
 ## How it's organized
@@ -30,6 +30,10 @@ neural_gateway/
 │   │   ├── planning.py                   # single-model & multi-stage execution plan builder
 │   │   ├── verifiers.py                  # local zero-cost AST syntax & JSON schema verifiers
 │   │   ├── router.py                      # route() — primary end-to-end routing engine
+│   │   ├── execution.py                   # carries out a plan: backups, cascade, stages, reviews
+│   │   ├── artifact_store.py              # uploaded files, found by a random ID and kept for a day
+│   │   ├── plan_store.py                  # remembers routed plans, so /execute runs the plan you saw
+│   │   ├── request_content.py             # turns a prompt and its files into the messages a model gets
 │   │   └── formatting.py                   # human-readable decision summaries & explanations
 │   └── api/
 │       ├── schemas.py                       # Pydantic request/response schemas
@@ -47,6 +51,8 @@ neural_gateway/
 ├── tests/
 │   ├── test_router.py           # end-to-end scenario tests
 │   ├── test_domain_classifier.py # domain classification unit tests
+│   ├── test_execution.py        # backups, cascade, stages and reviews, with made-up models
+│   ├── test_api_execute.py      # /artifacts, /route and /execute together, with a stand-in OpenRouter
 │   └── test_hardening.py        # SLA constraint & security hardening tests
 ├── frontend.py                  # Streamlit control plane & interactive dashboard
 ├── requirements.txt             # project dependencies
@@ -79,16 +85,16 @@ audio/video duration if present on the host `PATH`.
 
 ## Prerequisites (ONNX & Vector Embeddings)
 
-Neural Gateway uses a high-precision K-Nearest Neighbors (KNN) Vector Embedding Engine powered by **BAAI/bge-large-en-v1.5** to semantically parse and categorize prompts before they are routed.
+Neural Gateway turns each prompt into a vector with **BAAI/bge-large-en-v1.5** and sorts it with three logistic regression classifiers: task, domain and risk. The 8 most similar labelled examples (K-Nearest Neighbors) then settle the smaller details, such as how complex the task is.
 
-Because it uses `fastembed` (ONNX Runtime), it runs **entirely on the CPU** in under 70 milliseconds and requires zero GPU VRAM. It operates 100% locally and offline without any need for an Ollama server or PyTorch.
+Because it uses `fastembed` (ONNX Runtime), it runs **entirely on the CPU** and needs no GPU, no Ollama server and no PyTorch. After the first download it works offline.
 
 1. **Install Python 3.10+**
 2. The embedding model is automatically downloaded and cached by `fastembed` on the very first startup. No manual downloading is required.
 
 ## Run the Service & UI
 
-Neural Gateway now features a premium **Streamlit Frontend** with Glassmorphism design, Custom Model Allowlisting, and Stage 2 LLM execution (directly streaming responses from OpenRouter using the dynamically selected optimal model).
+Neural Gateway now features a premium **Streamlit Frontend** with Glassmorphism design, Custom Model Allowlisting, and Stage 2 LLM execution: the Generate button carries out exactly the plan you were shown, through OpenRouter, and shows the finished answer.
 
 You need two terminals to run the full stack:
 
@@ -138,12 +144,27 @@ Response shape (abridged):
 }
 ```
 
+To get the answer, send the same prompt to `/execute` with the `plan_id` you were given and your OpenRouter key:
+
+```bash
+curl -X POST http://127.0.0.1:8000/execute \
+  -H "Content-Type: application/json" -H "x-openrouter-key: $OPENROUTER_API_KEY" \
+  -d '{"prompt": "Implement a concurrent web crawler ...", "plan_id": "..."}'
+```
+
+To send a file with a request, upload it first and pass its ID in `artifact_ids`:
+
+```bash
+curl -X POST "http://127.0.0.1:8000/artifacts?name=contract.pdf" --data-binary @contract.pdf
+```
+
 ## Endpoints
 
 | Method | Path             | Purpose |
 |--------|------------------|---------|
+| POST   | `/artifacts`     | Upload a file (up to 20 MB) and get an ID for it |
 | POST   | `/route`         | Run the full routing pipeline for a request (Control Plane) |
-| POST   | `/execute`       | Run the pipeline, execute the LLM via OpenRouter, and verify it (Data Plane) |
+| POST   | `/execute`       | Carry out a plan through OpenRouter: backups, cascade, stages and reviews (Data Plane) |
 | POST   | `/train_parser`  | Dynamically train the vector embedding matrix with a correction |
 | POST   | `/outcome`       | Feed an observed outcome back into a model's Task-Conditional Bayesian priors |
 | GET    | `/models`        | List the canonical registry (summary view) |
@@ -176,9 +197,10 @@ pytest tests/ -v
 
 ## Production requirements
 
-Neural Gateway is a routing control plane, not a model executor. A production
-deployment must invoke the selected plan in a separate execution service,
-verify outputs, and submit authenticated outcomes. Name-derived fallback
+`/execute` calls the models itself, so no separate execution service is needed.
+Uploaded files and routed plans are kept by one server process, though: a
+deployment with several servers needs a shared store for both, and should
+report real outcomes to `/outcome`. Name-derived fallback
 scores are development fixtures only: with the default
 `NEURAL_GATEWAY_REQUIRE_MEASURED_EVIDENCE=true`, models without curated benchmark or
 measured production evidence are rejected before scoring. Populate the
@@ -189,7 +211,7 @@ Set `NEURAL_GATEWAY_ADMIN_API_KEY` before enabling the mutable model and outcome
 endpoints. 
 
 **Security & File Access Defaults:**
-By default, `ALLOW_SERVER_FILE_PATHS` in `app/config.py` is disabled to prevent Path Traversal attacks. When testing local files or artifacts, you MUST upload them via the frontend UI rather than supplying local paths to the `/execute` API, as the API drops all absolute host paths for security. Use authenticated uploads or object-store references instead for production deployments.
+By default, `ALLOW_SERVER_FILE_PATHS` in `app/config.py` is disabled to prevent Path Traversal attacks. Files are uploaded to `POST /artifacts` instead (the UI does this for you), and requests name them by a random ID, never by a path. Uploads are deleted a day later. Put the service behind your own sign-in before you open it to others, because uploading needs no key.
 
 Tests mirror the original design-doc demonstration scenarios: a coding
 task, a high-risk legal contract review, audio summarization, an
@@ -213,5 +235,5 @@ long-context research with citations, and file-driven conflict detection.
 7. **Multi-stage workflows get structured planning** — OCR, document QA,
    summarization, etc. can be routed to different specialist models within
    one plan.
-8. **Mathematical Purity** — Cost/Latency are strictly enforced as absolute filters, ranking uses purely absolute scale utilities (no min-maxing), Bayesian priors never double count observations, and confidence scores explicitly distinguish between Thompson Sampling win-rates and actual predicted task success.
+8. **Mathematical Purity** — Cost/Latency are strictly enforced as absolute filters, ranking compares each model with the others in the running on a 0 to 1 scale per measure, Bayesian priors never double count observations, and confidence scores explicitly distinguish between Thompson Sampling win-rates and actual predicted task success.
 

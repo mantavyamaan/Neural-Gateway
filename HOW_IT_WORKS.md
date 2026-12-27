@@ -20,7 +20,7 @@ Normally, you would have to decide which model to use for every question. Neural
 4. Runs a statistical simulation to see how sure it can be about that pick.
 5. Shows you the pick, along with details about why that model was chosen.
 
-**Step two, "🚀 Generate with Selected Model".** Neural Gateway sends your prompt to a model through OpenRouter, with your own OpenRouter key, and shows you the answer.
+**Step two, "🚀 Generate with Selected Model".** Neural Gateway sends your prompt to the model it just picked, through OpenRouter, with your own OpenRouter key, and shows you the answer. If the plan names more than one model, it runs all of them in order.
 
 In short: Neural Gateway = a router that tries to pick the best AI model for your specific question, and tells you how sure it is.
 
@@ -66,6 +66,7 @@ The backend is built on FastAPI (a modern Python web framework), and the screen 
 | 5 | Prompt Parser | `app/core/embedding_parser.py` and `app/core/semantic_parser.py` | Turns your prompt into numbers and works out what kind of task it is. |
 | 6 | Filters | `app/core/feasibility.py` and `app/core/policy.py` | Remove the models that can't do the task or aren't allowed to. |
 | 7 | Scoring Engine | `app/core/scoring.py` | Builds the Pareto frontier, scores the models and runs the simulation. |
+| 8 | Plan Runner | `app/core/execution.py` | Asks the models in the plan for the answer, and has it checked. |
 
 ---
 
@@ -78,6 +79,7 @@ This section walks through everything that happens between the moment you press 
 The screen collects:
 
 - The prompt you typed (e.g., "Explain photosynthesis").
+- Any files you attached. Each one is uploaded first (`POST /artifacts`), and the request then carries only its ID.
 - The settings in the sidebar, such as JSON mode, web search, the longest wait and the highest cost you accept, and which models are allowed.
 
 It then sends an HTTP POST request to the backend. Shortened, it looks like this:
@@ -250,21 +252,21 @@ Why report confidence at all? Because it's honest and useful:
 
 ### Step 8 — Calling the Chosen LLM
 
-When you press "Generate with Selected Model", the screen sends your prompt to `/execute`, together with your OpenRouter key. The server routes the prompt again, and then asks the model it picked for the answer:
+When you press "Generate with Selected Model", the screen sends your prompt to `/execute`, together with the ID of the plan you were just shown and your OpenRouter key. The server looks the plan up and carries out exactly that plan, on the same files and with the same settings. It doesn't choose again. A plan is remembered for an hour; after that, or if you have changed the prompt, you are asked to route it again.
 
-```python
-resp = await client.post(
-    "https://openrouter.ai/api/v1/chat/completions",
-    headers={"Authorization": f"Bearer {x_openrouter_key}"},
-    json={"model": model_name, "messages": [{"role": "user", "content": payload.prompt}]},
-)
-return resp.json()["choices"][0]["message"]["content"]
-```
+How the plan is carried out depends on its type:
+
+| Plan | What happens |
+|---|---|
+| **One model** | The picked model answers. |
+| **Cascade** | The cheap model answers first. For a coding task the server checks that the answer is valid Python, for a JSON task that it is valid JSON, and for anything else only that it isn't empty. If the check fails, the first backup model answers instead. |
+| **Several stages** | Each model does its step in order, and gets the result of the step before. For a scanned document, for example, one model reads the scan and the next one answers from the text. |
 
 - Every model is called through OpenRouter, so one key is enough for all of them. Models on your own computer are not supported.
-- The whole answer comes back at once. The server waits up to 60 seconds for it.
-- In a cascade, the cheap model answers first. For a coding task the server checks that the answer is valid Python, and for a JSON task that it is valid JSON. If the check fails, the first backup model answers instead. Other tasks have no such check.
-- `/execute` asks one model for the whole answer. It can't run a plan with several stages yet, so such a plan is only a recommendation.
+- The whole answer comes back at once. The server waits up to 120 seconds for each model.
+- If a model can't be reached, is overloaded or returns nothing, the next backup model answers. A wrong key or an empty balance would fail the same way everywhere, so then you get the error at once.
+- Text is taken out of files that have any (PDF, Word, Excel, PowerPoint, plain text) and added to the prompt. Scans, pictures and recordings are sent as they are.
+- If the plan names models that check the answer, they review it at the end. A review never changes the answer. If it finds a problem, or gives no clear verdict, the answer is flagged for a person to check.
 
 ### Step 9 — Packaging the Response & Showing the Result
 
@@ -303,13 +305,19 @@ return resp.json()["choices"][0]["message"]["content"]
 ```json
 {
   "status": "success",
+  "plan_id": "3f0c...",
   "model_used": "provider/model-a",
   "cascaded": false,
+  "used_backup": false,
+  "multi_stage": false,
+  "stages": [],
+  "reviews": [],
+  "needs_human_check": false,
   "response": "Photosynthesis is the process by which plants..."
 }
 ```
 
-`cascaded` is true if the cheap model's answer failed its check and a backup model answered.
+`cascaded` is true if the cheap model's answer failed its check and a backup model answered. `used_backup` is true if the picked model couldn't answer at all. `stages` holds the result of every step of a plan with several stages, and `reviews` what the checking models said.
 
 The screen shows the picked model, the confidence, the expected time and cost, what the parser understood, and how many models were left after each filter. The full JSON is one click away. The answer appears below it after you generate it.
 
@@ -403,6 +411,7 @@ These settings go in a `.env` file or in the environment. All of them are option
 | `NEURAL_GATEWAY_CORS_ORIGINS` | `http://localhost:8501,http://127.0.0.1:8501` | Which web pages may call the API from a browser. |
 | `NEURAL_GATEWAY_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | The small embedding model that recognises business domains (CRM, HR, projects and accounts). The main parser's model is set in `embedding_parser.py`. |
 | `NEURAL_GATEWAY_DB_PATH` | `neural_gateway_registry.db` | Where the registry database is kept. |
+| `NEURAL_GATEWAY_UPLOAD_DIR` | `data/uploads` | Where uploaded files are kept. They are deleted after a day. |
 | `NEURAL_GATEWAY_API_URL` | `http://127.0.0.1:8000` | Where the screen (`frontend.py`) finds the backend. |
 
 Two values are set in the code rather than in `.env`: the 1,500 simulation rounds (`n_sim` in `app/core/scoring.py`) and the 60 seconds the model list is kept in memory (`_MODEL_CACHE_TTL` in `app/core/database.py`).

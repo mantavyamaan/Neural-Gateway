@@ -54,8 +54,7 @@ app = FastAPI(
     description=(
         "Adaptive Task and LLM Allocation System — a complete, end-to-end AI agent "
         "and neural routing gateway. Neural Gateway decides which model should handle a request "
-        "using Bayesian inference, and acts as an intelligent proxy to actively generate "
-        "and stream the final response back to the user."
+        "using Bayesian inference, and carries out that decision through OpenRouter."
     ),
     version=ROUTER_VERSION,
     lifespan=lifespan,
