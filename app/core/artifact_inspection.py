@@ -261,6 +261,56 @@ def extract_text_preview(path: str, fmt: str, max_words: int = 500) -> Optional[
         return None
 
 
+def extract_text(path: str, fmt: str, max_chars: int = 2_000_000) -> str:
+    """All the text in a file, or "" when it holds none (a scan, a photo, a recording)."""
+    parts: List[str] = []
+    try:
+        if fmt == "pdf" and fitz is not None:
+            with fitz.open(path) as doc:
+                parts = [page.get_text("text") for page in doc]
+        elif fmt == "spreadsheet" and not path.lower().endswith(".csv") and openpyxl is not None:
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            for ws in wb.worksheets:
+                parts.append(f"Sheet: {ws.title}")
+                parts.extend("\t".join("" if c is None else str(c) for c in row)
+                             for row in ws.iter_rows(values_only=True) if any(c is not None for c in row))
+            wb.close()
+        elif fmt == "presentation" and pptx_mod is not None:
+            from pptx import Presentation
+            for number, slide in enumerate(Presentation(path).slides, 1):
+                parts.append(f"Slide {number}")
+                parts.extend(shape.text_frame.text for shape in slide.shapes if shape.has_text_frame)
+        elif fmt in ("text", "spreadsheet"):  # a .csv is plain text
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                parts = [fh.read(max_chars)]
+    except Exception:
+        return ""
+    return "\n".join(p for p in parts if p.strip())[:max_chars].strip()
+
+
+# Rough sizes of what a model reads. Text is about 4 characters a token; the others are
+# typical figures for current multimodal models, which each count a little differently.
+CHARS_PER_TOKEN = 4
+IMAGE_TOKENS = 1_100
+SCANNED_PAGE_TOKENS = 1_100
+AUDIO_TOKENS_PER_SECOND = 32
+VIDEO_TOKENS_PER_SECOND = 300
+
+
+def estimate_tokens(profile: ArtifactProfile, path: str) -> int:
+    """How many input tokens a file adds to a request."""
+    if profile.format == "image":
+        return IMAGE_TOKENS
+    if profile.format == "audio":
+        return AUDIO_TOKENS_PER_SECOND * (profile.audio_duration_sec or 120)
+    if profile.format == "video":
+        return VIDEO_TOKENS_PER_SECOND * (profile.video_duration_sec or 60)
+    text = extract_text(path, profile.format)
+    if not text and profile.format == "pdf":
+        return SCANNED_PAGE_TOKENS * (profile.page_count or 1)
+    return len(text) // CHARS_PER_TOKEN + 1
+
+
 def infer_topic(preview: Optional[str]) -> Optional[str]:
     """Score the preview against TOPIC_KEYWORDS; return best match or None."""
     if not preview:
@@ -356,6 +406,7 @@ def inspect_artifacts(
                 profile.source_path = path
                 profile.file_size_bytes = os.path.getsize(path)
                 profile.extraction_method = "library"
+                profile.estimated_tokens = estimate_tokens(profile, path)
                 preview = extract_text_preview(path, fmt)
                 profile.extracted_text_preview = preview
                 profile.inferred_topic = infer_topic(preview)

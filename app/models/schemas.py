@@ -33,6 +33,7 @@ class ArtifactProfile:
     # ---- file-driven pipeline fields ----
     source_path: Optional[str] = None
     file_size_bytes: Optional[int] = None
+    estimated_tokens: int = 0
     extracted_text_preview: Optional[str] = None
     inferred_topic: Optional[str] = None
     extraction_method: str = "heuristic"

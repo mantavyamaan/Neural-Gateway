@@ -176,7 +176,7 @@ def parse_task_request(
     extracted_text_summary = " ".join(previews)[:2000] if previews else None
     detected_languages = sorted({a.detected_language for a in artifacts if a.detected_language})
     total_file_size = sum(a.file_size_bytes or 0 for a in artifacts)
-    estimated_tokens += total_file_size // 5
+    estimated_tokens += sum(a.estimated_tokens for a in artifacts)
 
     hard = deterministic_extract(prompt, input_formats, estimated_tokens)
     if not hard["requires_ocr"]:
