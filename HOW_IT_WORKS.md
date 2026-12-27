@@ -89,11 +89,12 @@ POST http://127.0.0.1:8000/route
 {
   "prompt": "Explain photosynthesis",
   "estimated_tokens": 5,
-  "estimated_output_tokens": 50,
-  "request_constraints": { "max_latency_ms": 30000, "max_cost_usd": 0.00055 },
+  "request_constraints": { "max_latency_ms": 60000, "max_price_per_million_usd": 10 },
   "tenant_context": { "tenant_id": "tenant-ui-demo" }
 }
 ```
+
+The price limit is in dollars per million tokens. The server works out how long the answer is likely to be from the kind of task, and turns the price into a cost limit for this request.
 
 Think of this as dropping a letter into a mailbox: the letter contains your question and your conditions. There is no API key in it, because choosing a model doesn't need one.
 
@@ -119,6 +120,8 @@ The registry is a small SQLite database that knows which models exist. It is fil
 2. The current list of models and prices is fetched from OpenRouter and saved. If OpenRouter can't be reached, the models saved earlier are used.
 3. In the background, extra signals (what each model's public description and tags say it is good at) are added to the scores.
 
+A model that OpenRouter no longer lists is switched off.
+
 Each model entry is a JSON record. Shortened, it looks like this:
 
 ```json
@@ -128,9 +131,9 @@ Each model entry is a JSON record. Shortened, it looks like this:
   "tier": "Mid",
   "context": { "window": 128000 },
   "pricing": { "input_cost": 0.15, "output_cost": 0.6, "relative_cost_score": 0.015 },
-  "performance": { "coding": 0.82, "reasoning": 0.74, "summarization": 0.74 },
+  "performance": { "coding": 0.57, "reasoning": 0.72, "summarization": 0.72 },
   "ops_static": { "latency_score": 0.7, "reliability": 0.99 },
-  "ops_dynamic": { "recent_latency_ms": 1335.6, "tokens_per_sec": 124.2 },
+  "ops_dynamic": { "recent_latency_ms": 1200.0, "tokens_per_sec": 110.0 },
   "priors": { "global": { "alpha": 14.0, "beta": 6.0 } },
   "evidence": { "eligible_for_auto_route": true }
 }
@@ -145,9 +148,15 @@ Each model entry is a JSON record. Shortened, it looks like this:
 | `performance` | Scores from 0 to 1 for each kind of task. |
 | `ops_static`, `ops_dynamic` | Speed, reliability and load figures. |
 | `priors` | What the system believes about the model's quality so far. Reported outcomes update it. |
-| `evidence` | Whether there is enough information about the model to pick it automatically. |
+| `evidence` | Whether anything is known about the model's skills (a benchmark, or what its public page says), so that it may be picked automatically. |
 
-**Where the numbers come from:** the prices and context sizes come from OpenRouter. The quality scores start from the model's tier, and are adjusted with benchmark figures where OpenRouter lists them and with the public signals from point 3 above. The speed, failure and load figures are mostly starting estimates for the tier, with a little random variation, and not live measurements. Reported outcomes (`/outcome`) update `priors`, so the quality estimates follow real results over time.
+**Where the numbers come from:** the prices, the context sizes, and what a model can take in and do (pictures, sound, JSON, tools) come from OpenRouter. The quality scores come from three places:
+
+1. **Benchmarks**, where OpenRouter lists them (the Artificial Analysis indexes). These indexes run to 100, but the best models only reach about 60. So they are put on a new scale: the best model gets 0.97, and the others get their share of the way up from 0.50. Without this step, a model with a real benchmark would look worse than one with none.
+2. **The tier**, for a model without a benchmark: it starts from the average of the measured models in its tier.
+3. **Its public page**: a word or a tag like "coding" adds 0.05 to that skill. It never replaces a benchmark, because it says what a model is meant for and not how good it is.
+
+The speed, failure and load figures are typical figures for the tier, unless OpenRouter lists a measured speed. Reported outcomes (`/outcome`) update `priors`, so the quality estimates follow real results over time.
 
 **Important optimisation:** the model list is kept in memory (`_model_cache` in `app/core/database.py`) and reused for up to 60 seconds, so most requests do not have to read the database again.
 
@@ -171,9 +180,9 @@ What the vector is used for:
 1. **Three classifiers** (logistic regression, trained on more than 6,000 labelled example prompts) decide the kind of task (coding, summarization, chat and so on), the domain (such as legal, medical or general) and the risk level.
 2. **The 8 most similar example prompts** vote on the remaining details, such as how complex the task is and whether the answer should be checked.
 3. **A safety net** handles unusual prompts. If nothing in the examples is close to your prompt, it is treated as general chat and marked as needing a check.
-4. **Safety rules** look for words that signal danger or a sensitive area, such as self-harm, deleting databases, or legal and medical questions. They can raise the risk level, but never lower it.
+4. **Safety rules** look for words that signal danger or a sensitive area, such as self-harm, deleting databases, or legal and medical questions. They can raise the risk level, but never lower it, and they have the last word: nothing that comes later can undo them. A prompt that signals danger to someone gets the highest level, "extreme". It is treated at least as strictly as "high", and always goes to a person as well.
 
-After that, simple checks on the prompt and your settings finish the picture. For example, an everyday coding or writing task outside medicine, law, finance and security is set to low risk, even if the classifier was more cautious.
+After that, simple checks on the prompt and your settings finish the picture. They look for instructions and not for single words: "the current price of gold" needs a web search, "electric current" doesn't. And an everyday coding or writing task outside medicine, law, finance and security is set to low risk, even if the classifier was more cautious.
 
 Why this matters for routing: the kind of task, the domain and the risk level decide which models are allowed, which quality scores count, and how much weight cost gets against quality.
 
@@ -181,7 +190,7 @@ Why this matters for routing: the kind of task, the domain and the risk level de
 
 Now the list of models gets shorter, in four moves.
 
-**1. Can the model do it?** A model is removed if it isn't available, lacks something the task needs (such as image input, JSON mode or web search), can't read enough text at once, or would break your cost or time limit. By default, a model without enough evidence behind its scores is removed too.
+**1. Can the model do it?** A model is removed if it isn't available, lacks something the task needs (such as image input, JSON mode or web search), can't read enough text at once, or would break your cost or time limit. By default, a model that nothing is known about is removed too.
 
 **2. Is the model allowed to do it?** Policy rules come next. Legal and high-risk tasks may only use Frontier models. A request for attack code is refused.
 
@@ -197,7 +206,7 @@ The **Pareto frontier** is the set of models that are not dominated by anyone: a
 frontier = pareto_frontier(enriched, eps=0.02)
 ```
 
-It compares five measures: quality, cost, speed, reliability and how the model is running. Differences smaller than the margin (`eps`) are ignored, so that a tiny difference doesn't knock a model out. If fewer than three models are left, the next best on quality are added back, so that there is always something to compare.
+It compares five measures: quality, cost, speed, reliability and how the model is running. Cost and speed are worked out for this request: for a long document with a short answer, the price of reading counts most, and for a long answer, the price and the speed of writing. Differences smaller than the margin (`eps`) are ignored, so that a tiny difference doesn't knock a model out. If fewer than three models are left, the next best on quality are added back, so that there is always something to compare.
 
 A simple analogy: imagine shopping for a laptop. If Laptop X is both faster AND cheaper than Laptop Y, you'd never buy Y. The Pareto frontier is the shortlist of laptops where every option makes sense for someone.
 
@@ -214,7 +223,7 @@ This is the heart of Neural Gateway. Even after the Pareto filter, there are sti
 1. **Set a deterministic random seed.** The seed is computed from a hash of the model names, the kind of task, the domain and the prompt. The same prompt with the same model data always gives the same result, so a decision can be repeated and checked.
 
 2. **Run 1,500 simulation rounds.** In each round:
-   - **Draw a quality.** For each shortlisted model, draw a random quality from a **Beta distribution** centred on its quality score. The less the system knows about the model, the wider the spread.
+   - **Draw a quality.** For each shortlisted model, draw a random quality from a **Beta distribution** centred on its quality score. The fewer outcomes the system has seen from the model, the wider the spread.
    - **Shake the other measures a little.** Cost, reliability and running condition get a very small random change.
    - **Record the winner.** The model with the highest utility in this round gets one "win."
 
@@ -246,9 +255,11 @@ Why report confidence at all? Because it's honest and useful:
 
 **What happens when confidence is low:** the router still returns its best pick, and flags it for a person to check (`escalate_to_human` is true). By default this happens below 0.55, or below 0.75 for a high-risk task. The flag is also set when the parser wasn't sure what kind of task it was. Low confidence alone never makes the router abstain.
 
-**A shortcut for easy tasks:** if the task is simple and low-risk, and a small, cheap model such as Llama 3.1 8B is available, the router picks that model first and keeps the best-scoring other models as backups. This is called a **cascade**. Its confidence is shown as at least 0.70, whatever its share of wins.
+**A shortcut for easy tasks:** if the task is simple and low-risk, and a small model such as Llama 3.1 8B costs less than the pick, the router tries that model first. The pick and the other best-scoring models are its backups. This is called a **cascade**. The confidence you see is still the one of the pick, because it says how sure the router is about its best model. A cascade is not flagged for low confidence, since the task is easy and a better model stands behind the small one.
 
-**The plan:** the final decision is a plan with the picked model, up to three backup models, up to two models that could check the answer, and the expected time and cost. For a task with several stages (e.g., read a document, then summarise it), the plan can name a different model for each stage. If the finished plan would break your cost or time limit, the router abstains.
+**The plan:** the final decision is a plan with the picked model, up to three backup models, up to two models that check the answer, and the expected time and cost. A checking model has to judge at least as well as the model it checks, where there is one, and the cheapest of those is used. For a task with several steps (e.g., read a document, then summarise it), the plan can name a different model for each step, if that makes the steps clearly better and stays within your limits.
+
+If a review that a rule asks for doesn't fit in your cost or time limit, it is left out and the answer is flagged for a person to check. If the answer itself would break a limit, the router abstains.
 
 ### Step 8 — Calling the Chosen LLM
 
@@ -264,8 +275,10 @@ How the plan is carried out depends on its type:
 
 - Every model is called through OpenRouter, so one key is enough for all of them. Models on your own computer are not supported.
 - The whole answer comes back at once. The server waits up to 120 seconds for each model.
+- If the task needs a web search, because you switched it on or because the prompt asks for something current, OpenRouter's web search is added to the call.
 - If a model can't be reached, is overloaded or returns nothing, the next backup model answers. A wrong key or an empty balance would fail the same way everywhere, so then you get the error at once.
 - Text is taken out of files that have any (PDF, Word, Excel, PowerPoint, plain text) and added to the prompt. Scans, pictures and recordings are sent as they are.
+- Answers are text. A request for a picture or a video gets no model.
 - If the plan names models that check the answer, they review it at the end. A review never changes the answer. If it finds a problem, or gives no clear verdict, the answer is flagged for a person to check.
 
 ### Step 9 — Packaging the Response & Showing the Result
@@ -340,23 +353,27 @@ Each model gets a utility score made of seven parts:
 
 $$U = w_q Q - w_u N - w_c C + w_l L + w_r R + w_s S + w_h H$$
 
-Each part is scaled from 0 to 1 across the models being compared:
+Each part is scaled from 0 to 1 across the shortlist, the models that are left after the Pareto step. So one absurdly expensive model elsewhere in the registry can't make all the others look equally cheap. A gap that is too small to matter (under 0.05, or 0.01 for cost) is not stretched to the full scale:
 
 | Part | Meaning | Weight in the "balanced" profile |
 |---|---|---|
 | $Q$ | Quality for this task | 0.30 |
 | $N$ | How uncertain that quality is (counts against the model) | 0.10 |
-| $C$ | Cost (counts against the model) | 0.30 |
-| $L$ | Speed | 0.10 |
+| $C$ | Cost of this request, as its average price per token (counts against the model) | 0.30 |
+| $L$ | Speed for this request, from the wait for the first word and the time to write the answer | 0.10 |
 | $R$ | Reliability | 0.10 |
 | $S$ | How suitable the model is for the risk and domain | 0.05 |
 | $H$ | How the model is running (delays, failures, load) | 0.05 |
 
-The weights change with the task. High-risk tasks care much less about cost and more about reliability and safety. Simple chat cares most about cost. Coding, research and several other kinds of work have their own profiles, all in `WEIGHT_PROFILES` in `app/core/scoring.py`.
+The weights change with the task. High-risk tasks care much less about cost and more about reliability and safety. Simple chat cares most about cost. Coding, research and several other kinds of work have their own profiles, all in `WEIGHT_PROFILES` in `app/core/scoring.py`. A request can also name a profile itself, with `profile_name`. High-risk tasks keep the strict one whatever the request says.
+
+The quality score is a weighted average too: what the system believes about the model overall (13%) and at this kind of task (24%), how its skills fit the task (20%) and its steps (26%), and how it does in the domain (17%). That average counts for 76%, and how the model is running for the other 24%.
 
 ### Why Add Random Noise?
 
 Because real model performance varies, and the quality scores are only estimates. The fixed scores alone would say which model is ahead, but not whether it is far ahead or only just. The random draws ask "what if the underdog performs well today?" many times over, and the answer is the confidence.
+
+How far a draw can stray depends on the two beliefs that outcomes update, and only as far as their share in the quality score. The draw is then put on the same 0 to 1 scale as the quality in the formula, so that a surprise counts exactly as much as a real difference would.
 
 ### Why a Deterministic Seed?
 
@@ -386,6 +403,8 @@ The scoring code was rewritten on 16 July 2026. Three things changed:
 
 **How it was measured:** the version from 13 July and the version from 16 July ran on the same machine (2.3 GHz Intel Xeon), with the same 342-model registry, the same scoring weights and the same made-up requests: 500 random ones for the typical case and 120 for the case with all 342 models. The times are medians, and cover the steps from filtering the models to the confidence score. They do not include reading the prompt (Step 4) or waiting for the chosen model's answer (Step 8), so they are not the time of a whole request.
 
+**Since then:** the scoring rules were corrected on 27 December 2026 (see Section 5), so today's picks differ from both of those versions. The work per request is about the same: with a list of 338 models, the corrected version took 18 ms and the one before it 19 ms on the same machine.
+
 **Also kept in memory:**
 
 - The embedding model is loaded once and reused for every request.
@@ -403,9 +422,8 @@ These settings go in a `.env` file or in the environment. All of them are option
 | `NEURAL_GATEWAY_ALLOWED_PROVIDERS` | not set | Only route to these providers, e.g. `OpenAI,Anthropic`. A single request can set its own list. |
 | `NEURAL_GATEWAY_ESCALATE_THRESHOLD` | 0.55 | Below this confidence, the pick is flagged for a person to check. |
 | `NEURAL_GATEWAY_HIGH_THRESHOLD` | 0.75 | The same, for high-risk tasks. |
-| `NEURAL_GATEWAY_ABSTAIN_THRESHOLD` | 0.40 | A lower line that also only flags the pick, despite its name. |
 | `NEURAL_GATEWAY_PARSER_ESCALATE_THRESHOLD` | 0.65 | Flag the pick when the parser is less sure than this about the kind of task. |
-| `NEURAL_GATEWAY_REQUIRE_MEASURED_EVIDENCE` | true | Only pick models that have enough evidence behind their scores. |
+| `NEURAL_GATEWAY_REQUIRE_MEASURED_EVIDENCE` | true | Only pick models that something is known about: a benchmark, or what their public page says. |
 | `NEURAL_GATEWAY_ADMIN_API_KEY` | not set | The key for adding and deleting models and reporting outcomes. Without it, those actions are switched off. |
 | `NEURAL_GATEWAY_ALLOW_SERVER_FILE_PATHS` | false | Whether a request may name files on the server for the router to inspect. |
 | `NEURAL_GATEWAY_CORS_ORIGINS` | `http://localhost:8501,http://127.0.0.1:8501` | Which web pages may call the API from a browser. |
