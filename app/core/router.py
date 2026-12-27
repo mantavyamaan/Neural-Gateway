@@ -189,7 +189,7 @@ def route(
             elif is_json:
                 cascade_strategy = "json_schema"
             else:
-                cascade_strategy = "semantic_similarity"
+                cascade_strategy = "non_empty"
                 
             primary_model = cheap_models[0]
             # Cascade routing: cheap model selected for low-complexity task with fallback safety net
@@ -228,7 +228,8 @@ def route(
         if multi_plan and multi_plan.expected_quality >= single_plan.expected_quality + 0.03:
             plan = multi_plan
 
-    if cascade_strategy:
+    # A cascade tries one cheap model first, so it only fits a plan with one model.
+    if cascade_strategy and plan is single_plan:
         plan.plan_type = "cascade"
         plan.verification_strategy = cascade_strategy
         plan.explanation["cascade_note"] = "Cascade routing triggered: using cheap model with verification."

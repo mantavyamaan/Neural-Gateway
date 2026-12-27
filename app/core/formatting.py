@@ -42,7 +42,7 @@ def format_decision_summary(decision: RoutingDecision) -> str:
         lines.append("-- Selected Plan --")
         lines.append(f"  Plan ID: {plan.plan_id}")
         lines.append(f"  Plan type: {plan.plan_type}")
-        if plan.plan_type == "single_model":
+        if plan.selected_model:
             lines.append(f"  Primary model: {plan.selected_model}")
         else:
             for sr in plan.stage_routes:

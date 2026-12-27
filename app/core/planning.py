@@ -148,6 +148,7 @@ def generate_multi_stage_plan(
             "risk_tier": task.risk_tier,
             "workflow_profile": task.workflow_profile,
             "verifiers_attached": [v["name"] for v in final_verifiers],
+            "verifier_types": policy.require_verifier_types,
             "policy_notes": policy.notes,
             "note": "Per-stage specialization; sequential latency is additive.",
         },
@@ -231,6 +232,7 @@ def generate_single_model_plan(
             "workflow_profile": task.workflow_profile,
             "stages": task.required_stages,
             "verifiers_attached": [v["name"] for v in final_verifiers],
+            "verifier_types": policy.require_verifier_types,
             "policy_notes": policy.notes,
             "quality_breakdown": {
                 "family_fit": model["q"]["family_fit"],
