@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """
-Standalone CLI to manually trigger a full benchmark sync for all Neural Gateway models.
+Standalone CLI to run the signal sync for all Neural Gateway models that came from OpenRouter.
 
 Usage:
     python scripts/run_benchmark_sync.py
 
 This script:
-  1. Fetches live scores from Artificial Analysis, LiveBench, HuggingFace.
-  2. Normalizes all scores population-wide (no hardcoded ceilings).
-  3. Matches scores to every model in the Neural Gateway SQLite registry.
-  4. Unlocks all matched models (eligible_for_auto_route = True).
-  5. Prints a final summary report.
+  1. Reads the public model pages on OpenRouter and HuggingFace.
+  2. Adds what they say about each model's skills to its scores.
+  3. Unlocks the models that something is known about (eligible_for_auto_route = True).
+  4. Prints a final summary report.
 
-No LLM is used at any stage. All scoring is purely mathematical.
+The models and their benchmarks are loaded when the server starts (app/core/openrouter_sync.py).
 """
 
 import sys
@@ -33,8 +32,7 @@ from app.core.benchmark_sync import run_benchmark_sync
 
 def main() -> None:
     print("\n" + "=" * 60)
-    print("  Neural Gateway Automated Benchmark Sync")
-    print("  Zero hardcoding. Zero LLM judges. Pure leaderboard data.")
+    print("  Neural Gateway Signal Sync")
     print("=" * 60 + "\n")
 
     init_db()
@@ -64,9 +62,9 @@ def main() -> None:
     print("  SYNC COMPLETE")
     print("=" * 60)
     print(f"  Status         : {summary.get('status', 'unknown')}")
-    print(f"  Sources active : {summary.get('sources_active', 0)}/3")
+    print(f"  Sources active : {summary.get('sources_active', 0)}/2")
     print(f"  Total models   : {summary.get('total_models', 0)}")
-    print(f"  Newly unlocked : {summary.get('unlocked', 0)}")
+    print(f"  Unlocked now   : {summary.get('unlocked', 0)}")
     print(f"  No data found  : {summary.get('skipped_no_data', 0)}")
     print(f"\n  Registry state AFTER sync:")
     print(f"  Unlocked : {unlocked_after}")
@@ -76,7 +74,7 @@ def main() -> None:
     print("=" * 60 + "\n")
 
     if summary.get("status") == "no_sources":
-        print("WARNING: All 3 leaderboard sources were unreachable.")
+        print("WARNING: OpenRouter could not be reached.")
         print("Check your internet connection and try again.\n")
         sys.exit(1)
 

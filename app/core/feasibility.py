@@ -87,6 +87,9 @@ def feasibility_filter(
         if task.requires_citations and not caps.get("citation_support", False):
             reasons[name] = "missing_citation_support"
             continue
+        if not (task.requires_image_generation or task.requires_video_generation) and not caps.get("text_output", True):
+            reasons[name] = "no_text_output"
+            continue
         if task.requires_image_generation and not caps.get("image_generation", False):
             reasons[name] = "missing_image_generation"
             continue

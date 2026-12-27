@@ -16,7 +16,8 @@ without touching feasibility/policy/scoring code.
 """
 
 import hashlib
-from typing import Any, Dict, List
+import re
+from typing import Any, Dict, List, Optional
 
 from app.models.catalog import MODELS
 
@@ -66,67 +67,60 @@ class _Deterministic:
         return lo + frac * (hi - lo)
 
 
+def _names(name: str, hints: List[str]) -> bool:
+    """Whether a name holds one of the hints as a whole word, so "mini" isn't found in "gemini"."""
+    return any(re.search(r"(?<![a-z0-9.])" + re.escape(h) + r"(?![a-z0-9])", name) for h in hints)
+
+
+def _is_small(name: str) -> bool:
+    """A model of 9 billion parameters or fewer, when its name gives the size (as in "-7b")."""
+    sizes = re.findall(r"(?<![0-9.ax])(\d+(?:\.\d+)?)b(?![a-z0-9])", name)
+    return any(float(size) <= 9 for size in sizes)
+
+
 def _classify_tier(name: str) -> str:
     """Classify a model into Frontier / Mid / Economy tier.
-    
-    Order matters: specific overrides first, then Frontier hints
-    (checked before Economy so compound names like gpt-5.5-mini
-    resolve to Frontier via the gpt-5.5 match).
+
+    Order matters: models that are named one by one come first, then the smallest
+    versions of any family, then the Frontier families (so that GPT-5.4-mini counts
+    as Frontier), and general size words last.
     """
     n = name.lower()
-    
+
     # Strong "mini/flash" models that should NOT be Economy
-    mid_overrides = [
+    if _names(n, [
         "gpt-4o-mini", "o4-mini", "o3-mini",
         "gemini-2.5-flash", "gemini-3.5-flash", "gemini-3.1-flash",
-        "gemini-2.5-flash-lite", "claude-haiku-4", "claude-haiku",
-        "nova-pro",
-    ]
-    for override in mid_overrides:
-        if override in n:
-            return "Mid"
-    
-    # Frontier indicators (checked BEFORE economy)
-    frontier_hints = [
+        "claude-haiku", "nova-pro",
+    ]):
+        return "Mid"
+
+    if _names(n, ["nano", "micro", "lite", "distill", "mixtral-8x7b"]) or _is_small(n):
+        return "Economy"
+
+    if _names(n, [
         "opus", "ultra", "premier",
-        "gpt-5.6", "gpt-5.5", "gpt-5.4", "gpt-5.3", "gpt-5.2", "gpt-5.1",
-        "gpt-5-pro", "gpt-5-chat", "gpt-5-image", "gpt-5-codex", "gpt-5-mini",
-        "gpt-4.1", "gpt-4o", "gpt-4-turbo",
-        "o3-pro", "o3", "o4", "o1-pro", "o1",
+        "gpt-5", "gpt-4.1", "gpt-4o", "gpt-4-turbo", "o1", "o3", "o4",  # "gpt-5" covers 5.1, 5.2, ...
         "grok-4", "grok-build",
-        "405b", "maverick", "v4-pro",
-        "command-a", "claude-opus", "claude-sonnet", "claude-fable",
-        "gemini-3-pro", "gemini-3.1-pro", "gemini-2.5-pro",
-        "deepseek-v4-pro", "deepseek-r1",
+        "405b", "maverick",
+        "command-a", "claude-sonnet", "claude-fable",
+        "deepseek-r1",
         "mistral-large", "mistral-medium",
         "qwen3-max", "qwen3-coder", "qwen3.5-397b", "qwen3.6-max",
         "qwen3.7-max", "qwen3.7-plus",
-        "llama-4-maverick", "llama-3.3-70b", "llama-3.1-70b",
-        "nex-n2-pro",
-    ]
-    if any(hint in n for hint in frontier_hints):
+        "llama-3.3-70b", "llama-3.1-70b",
+        "pro", "large", "plus",
+    ]):
         return "Frontier"
-    
-    # Mild Frontier keywords
-    if any(hint in n for hint in ["pro", "large", "plus"]):
-        return "Frontier"
-    
-    # Economy indicators
-    economy_hints = [
-        "nano", "micro", "lite", "1b", "3b",
-        "distill", "instant", "7b", "8b", "mixtral-8x7b",
-    ]
-    if any(hint in n for hint in economy_hints):
+
+    if _names(n, ["mini", "small", "flash", "haiku", "instant"]):
         return "Economy"
-    
-    # Mild Economy keywords
-    if any(hint in n for hint in ["mini", "small", "flash", "haiku"]):
-        return "Economy"
-    
+
     return "Mid"
 
 
 def _is_open_weight(provider: str, name: str) -> bool:
+    """A guess from the maker and the name, for when nothing better is known."""
     prov_low = provider.lower()
     if prov_low in [p.lower() for p in OPEN_WEIGHT_PROVIDERS] or prov_low in ["meta-llama", "deepseek"]:
         return True
@@ -165,46 +159,69 @@ def _context_window_for_tier(tier: str) -> int:
     return 8_000
 
 
-def _build_performance(name: str, provider: str, tier: str, aa_data: Dict[str, Any] = None) -> Dict[str, float]:
-    base = _base_quality_for_tier(tier)
+# Artificial Analysis indexes run from 0 to 100, but the best models only reach about 60 on
+# them. So each index is rescaled: the best model gets BENCHMARK_BEST, and the others get
+# their share of the way up from BENCHMARK_FLOOR.
+BENCHMARK_FLOOR, BENCHMARK_BEST = 0.50, 0.97
+BENCHMARK_SKILLS = {
+    "intelligence_index": ("reasoning", "instruction_following", "mathematics"),
+    "coding_index": ("coding",),
+    "agentic_index": ("agentic_tasks",),
+}
+
+
+def benchmark_score(value: float, best: float) -> float:
+    share = min(max(value / best, 0.0), 1.0) if best > 0 else 0.0
+    return round(BENCHMARK_FLOOR + (BENCHMARK_BEST - BENCHMARK_FLOOR) * share, 3)
+
+
+def measured_skills(aa_data: Optional[Dict[str, Any]]) -> List[str]:
+    """The skills of a model that a benchmark has measured."""
+    return [skill for index, skills in BENCHMARK_SKILLS.items()
+            if (aa_data or {}).get(index) is not None for skill in skills]
+
+
+def _build_performance(name: str, tier: str, aa_data: Optional[Dict[str, Any]] = None,
+                       scale: Optional[Dict[str, Dict[str, float]]] = None,
+                       sees: Optional[bool] = None, hears: Optional[bool] = None) -> Dict[str, float]:
+    """Scores from 0 to 1 for each skill.
+
+    A model with an overall benchmark starts every skill from it. One without starts from
+    the average of its tier. `scale` holds the best index of all models ("best") and those
+    averages ("tier"); see app/core/openrouter_sync.py.
+    """
+    scale = scale or {}
+    best = scale.get("best") or {}
     low = name.lower()
-    perf = {}
-    for key in PERF_KEYS:
-        perf[key] = round(min(max(base, 0.05), 0.99), 3)
+    base = (scale.get("tier") or {}).get(tier, _base_quality_for_tier(tier))
+    aa_data = aa_data or {}
+    if aa_data.get("intelligence_index") is not None:
+        base = benchmark_score(aa_data["intelligence_index"], best.get("intelligence_index", 100.0))
+    perf = {key: base for key in PERF_KEYS}
+    for index, skills in BENCHMARK_SKILLS.items():
+        if aa_data.get(index) is not None:
+            for skill in skills:
+                perf[skill] = benchmark_score(aa_data[index], best.get(index, 100.0))
 
-    # Use actual benchmark data if available from Artificial Analysis
-    if aa_data:
-        if aa_data.get("intelligence_index") is not None:
-            iq = aa_data["intelligence_index"] / 100.0
-            perf["reasoning"] = round(min(max(iq, 0.05), 0.99), 3)
-            perf["instruction_following"] = round(min(max(iq, 0.05), 0.99), 3)
-            perf["mathematics"] = round(min(max(iq, 0.05), 0.99), 3)
-        if aa_data.get("coding_index") is not None:
-            cq = aa_data["coding_index"] / 100.0
-            perf["coding"] = round(min(max(cq, 0.05), 0.99), 3)
-        if aa_data.get("agentic_index") is not None:
-            aq = aa_data["agentic_index"] / 100.0
-            perf["agentic_tasks"] = round(min(max(aq, 0.05), 0.99), 3)
-
-    # We still keep vision/audio hints because AA doesn't provide multimodal scores yet
-    if any(h in low for h in VISION_HINTS):
-        perf["vision_understanding"] = round(min(perf["vision_understanding"] + 0.10, 0.99), 3)
-        perf["ocr"] = round(min(perf["ocr"] + 0.08, 0.99), 3)
-    if any(h in low for h in AUDIO_HINTS):
-        perf["audio_understanding"] = round(min(perf["audio_understanding"] + 0.12, 0.99), 3)
+    # The benchmarks don't cover pictures and sound.
+    if sees if sees is not None else any(h in low for h in VISION_HINTS):
+        perf["vision_understanding"] += 0.10
+        perf["ocr"] += 0.08
+    if hears if hears is not None else any(h in low for h in AUDIO_HINTS):
+        perf["audio_understanding"] += 0.12
     if tier == "Frontier":
-        perf["json_reliability"] = round(min(perf["json_reliability"] + 0.08, 0.99), 3)
-        
-    if name in ("DALL-E-3", "dall-e-3"):
+        perf["json_reliability"] += 0.08
+
+    if low == "dall-e-3":
         perf["image_generation"] = 0.99
     elif "midjourney-v6" in low or "flux-1-pro" in low:
         perf["image_generation"] = 0.96
     elif "midjourney" in low or "flux" in low:
         perf["image_generation"] = 0.94
-    if name in ("Runway-Gen3", "Pika-1") or "sora" in low:
+    if low in ("runway-gen3", "pika-1") or "sora" in low:
         perf["video_generation"] = 0.95
-        
-    return perf
+
+    return {key: round(min(max(value, 0.05), 0.99), 3) for key, value in perf.items()}
 
 
 def _build_benchmarks(base_perf: Dict[str, float]) -> Dict[str, float]:
@@ -219,31 +236,23 @@ def _build_benchmarks(base_perf: Dict[str, float]) -> Dict[str, float]:
     return out
 
 
-def _build_domains(provider: str, name: str, tier: str, perf: Dict[str, float] = None) -> Dict[str, float]:
-    base = _base_quality_for_tier(tier)
-    domains = {k: round(min(max(base, 0.05), 0.95), 3) for k in DOMAIN_KEYS}
-    domains["general"] = round(min(base + 0.05, 0.97), 3)
+def _build_domains(name: str, tier: str, perf: Dict[str, float]) -> Dict[str, float]:
+    base = perf["summarization"]  # a skill that no benchmark or hint changes, so the model's starting score
+    domains = {k: base for k in DOMAIN_KEYS}
+    domains["general"] = base + 0.05
     if tier == "Frontier":
         for k in ("legal", "medical", "finance"):
-            domains[k] = round(min(domains[k] + 0.08, 0.95), 3)
-            
-    # Use real benchmark performance to seed domains when available
-    if perf:
-        if perf.get("coding"):
-            domains["software"] = round(min(max(perf["coding"], domains["software"]), 0.95), 3)
-        if perf.get("mathematics"):
-            domains["mathematics"] = round(min(max(perf["mathematics"], domains["mathematics"]), 0.95), 3)
-            
-    # Keep legacy hints for non-benched domains
-    low = name.lower()
-    if "med" in low or "health" in low:
-        domains["medical"] = round(min(domains["medical"] + 0.12, 0.95), 3)
-    if "law" in low or "legal" in low:
-        domains["legal"] = round(min(domains["legal"] + 0.12, 0.95), 3)
-    if "fin" in low:
-        domains["finance"] = round(min(domains["finance"] + 0.12, 0.95), 3)
-        
-    return domains
+            domains[k] += 0.08
+    domains["software"] = perf["coding"]
+    domains["mathematics"] = perf["mathematics"]
+
+    if _names(name.lower(), ["med", "medical", "health", "clinical"]):
+        domains["medical"] += 0.12
+    if _names(name.lower(), ["law", "legal"]):
+        domains["legal"] += 0.12
+    if _names(name.lower(), ["fin", "finance"]):
+        domains["finance"] += 0.12
+    return {k: round(min(max(v, 0.05), 0.95), 3) for k, v in domains.items()}
 
 
 def _build_safety(tier: str) -> Dict[str, float]:
@@ -252,9 +261,10 @@ def _build_safety(tier: str) -> Dict[str, float]:
     return safety
 
 
-def _build_verifier_fit(tier: str) -> Dict[str, float]:
-    base = {"Frontier": 0.85, "Mid": 0.72, "Economy": 0.55}[tier]
-    return {k: round(min(max(base, 0.2), 0.97), 3) for k in VERIFIER_KEYS}
+def _build_verifier_fit(perf: Dict[str, float]) -> Dict[str, float]:
+    """How good a model is as a reviewer. Checking an answer takes reasoning, checking JSON takes JSON."""
+    judgement = (perf["reasoning"] + perf["instruction_following"]) / 2
+    return {k: round(perf["json_reliability"] if k == "schema_validation" else judgement, 3) for k in VERIFIER_KEYS}
 
 
 def _build_ops_static(tier: str) -> Dict[str, float]:
@@ -263,31 +273,33 @@ def _build_ops_static(tier: str) -> Dict[str, float]:
     return {"latency_score": round(latency_score, 3), "reliability": reliability}
 
 
-import random
+def _build_ops_dynamic(tier: str, name: Optional[str] = None) -> Dict[str, Any]:
+    """Typical speed and load figures for a tier.
 
-def _build_ops_dynamic(tier: str) -> Dict[str, Any]:
+    Nothing here is measured. A live model gets the plain typical figures, so that chance
+    never decides between two models. The development registry passes a `name`, which adds
+    a small variation of its own to each model, the same one every time.
+    """
+    vary = _seeded_rng(name, "ops").uniform if name else (lambda lo, hi: (lo + hi) / 2.0)
     # Base TTFT (Time To First Token) per tier — from Artificial Analysis p50 data
     base_ttft = {"Frontier": 3000.0, "Mid": 1200.0, "Economy": 500.0}.get(tier, 1200.0)
-    # Add realistic jitter (+/- 20%)
-    jitter = random.uniform(-0.2, 0.2) * base_ttft
-    actual_ttft = round(base_ttft + jitter, 1)
+    actual_ttft = round(base_ttft * vary(0.8, 1.2), 1)
 
     # Output throughput in tokens/sec — faster models tend to be smaller/quantised
     # Ranges from Artificial Analysis: Frontier ~40-80, Mid ~80-150, Economy ~150-300
     base_tps = {"Frontier": 60.0, "Mid": 110.0, "Economy": 200.0}.get(tier, 110.0)
-    tps_jitter = random.uniform(-0.15, 0.15) * base_tps
-    actual_tps = round(base_tps + tps_jitter, 1)
+    actual_tps = round(base_tps * vary(0.85, 1.15), 1)
 
     return {
         "recent_latency_ms": actual_ttft,
         "tokens_per_sec": actual_tps,
-        "recent_failure_rate": round(random.uniform(0.001, 0.02), 4),
-        "current_availability": round(random.uniform(0.99, 0.9999), 4),
-        "rate_limit_pressure": round(random.uniform(0.0, 0.2), 2),
-        "queue_pressure": round(random.uniform(0.0, 0.15), 2),
+        "recent_failure_rate": round(vary(0.001, 0.02), 4),
+        "current_availability": round(vary(0.99, 0.9999), 4),
+        "rate_limit_pressure": round(vary(0.0, 0.2), 2),
+        "queue_pressure": round(vary(0.0, 0.15), 2),
         "incident_status": "green",
-        "budget_pressure": round(random.uniform(0.05, 0.2), 2),
-        "telemetry_freshness_sec": random.randint(10, 120),
+        "budget_pressure": round(vary(0.05, 0.2), 2),
+        "telemetry_freshness_sec": int(vary(10, 120)),
     }
 
 
@@ -311,32 +323,39 @@ def _build_evaluation() -> Dict[str, Any]:
     }
 
 
-def _build_modalities(name: str, tier: str) -> Dict[str, bool]:
+def _build_modalities(name: str, tier: str, inputs: Optional[List[str]] = None) -> Dict[str, bool]:
+    """What a model takes as input: from `inputs`, the provider's own list, or else a guess from its name."""
     low = name.lower()
-    supports_vision = any(h in low for h in VISION_HINTS) or tier == "Frontier"
-    supports_audio = any(h in low for h in AUDIO_HINTS)
-    supports_video = supports_audio and tier in ("Frontier", "Mid")
+    if inputs:
+        image, audio, video = (kind in inputs for kind in ("image", "audio", "video"))
+    else:
+        image = any(h in low for h in VISION_HINTS) or tier == "Frontier"
+        audio = any(h in low for h in AUDIO_HINTS)
+        video = audio and tier in ("Frontier", "Mid")
     return {
         "text": True,
-        "image": supports_vision,
-        "pdf": True,  # all models accept PDF as extracted text at minimum
-        "audio": supports_audio,
-        "video": supports_video,
+        "image": image,
+        "pdf": True,  # text is taken out of these three, so every model can read it
+        "audio": audio,
+        "video": video,
         "spreadsheet": True,
         "presentation": True,
     }
 
 
-def _build_capabilities(name: str, tier: str) -> Dict[str, bool]:
+def _build_capabilities(name: str, tier: str, modalities: Dict[str, bool]) -> Dict[str, bool]:
     low = name.lower()
+    makes_images = any(h in low for h in ["dall-e", "stable-diffusion", "imagen", "midjourney", "flux"])
+    makes_videos = any(h in low for h in ["sora", "runway", "pika", "kling"])
     return {
+        "text_output": not (makes_images or makes_videos),
         "json_mode": tier in ("Frontier", "Mid") or "instruct" in low,
         "function_calling": tier in ("Frontier", "Mid"),
         "web_search": tier == "Frontier" or "gpt" in low or "gemini" in low or "grok" in low,
-        "ocr": _build_modalities(name, tier)["image"] or _build_modalities(name, tier)["pdf"],
+        "ocr": modalities["image"],  # reading a scan means looking at a picture of the page
         "citation_support": tier in ("Frontier", "Mid"),
-        "image_generation": any(h in low for h in ["dall-e", "stable-diffusion", "imagen", "midjourney", "flux"]),
-        "video_generation": any(h in low for h in ["sora", "runway", "pika", "kling"]),
+        "image_generation": makes_images,
+        "video_generation": makes_videos,
     }
 
 
@@ -349,7 +368,8 @@ def build_registry() -> List[Dict[str, Any]]:
     for provider, names in MODELS.items():
         for name in names:
             tier = _classify_tier(name)
-            perf = _build_performance(name, provider, tier)
+            perf = _build_performance(name, tier)
+            modalities = _build_modalities(name, tier)
             entry: Dict[str, Any] = {
                 "name": name,
                 "provider": provider,
@@ -358,20 +378,20 @@ def build_registry() -> List[Dict[str, Any]]:
                 "api_available": True,
                 "open_weight": _is_open_weight(provider, name),
                 "allowed_regions": ["global"],
-                "modalities": _build_modalities(name, tier),
-                "capabilities": _build_capabilities(name, tier),
+                "modalities": modalities,
+                "capabilities": _build_capabilities(name, tier, modalities),
                 "context": {"window": _context_window_for_tier(tier)},
                 "pricing": _pricing_for_tier(tier),
                 "ops_static": _build_ops_static(tier),
-                "ops_dynamic": _build_ops_dynamic(tier),
+                "ops_dynamic": _build_ops_dynamic(tier, name),
                 "priors": _build_priors(name),
                 "evaluation": _build_evaluation(),
                 "performance": perf,
                 "benchmarks": _build_benchmarks(perf),
-                "domains": _build_domains(provider, name, tier),
+                "domains": _build_domains(name, tier, perf),
                 "safety": _build_safety(tier),
                 "routing": _routing_meta(tier == "Economy"),
-                "verifier_fit": _build_verifier_fit(tier),
+                "verifier_fit": _build_verifier_fit(perf),
                 # These fields are intentionally synthetic and are suitable
                 # only for local development. Production feasibility rejects
                 # them unless explicitly configured otherwise.
