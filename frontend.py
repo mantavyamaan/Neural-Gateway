@@ -691,7 +691,7 @@ def get_friendly_reason(raw_data):
     elif status == "no_feasible_models":
         dr = raw_data.get("decision_record", {})
         feas = dr.get("feasibility_reasons", {})
-        limits = (st.session_state.request or {}).get("request_constraints", {})
+        limits = dr.get("limits", {})
         max_lat, max_cost = limits.get("max_latency_ms") or 0, limits.get("max_cost_usd") or 0
         
         # Check if all models failed due to latency or budget
@@ -814,7 +814,7 @@ with st.sidebar:
         req_cite   = st.toggle("Citations",    value=False)
 
     st.markdown('<div class="section-header">Performance Limits</div>', unsafe_allow_html=True)
-    max_latency = st.slider("Max Latency (ms)", 1000, 120000, 30000, 1000, format="%d ms")
+    max_latency = st.slider("Max Latency (ms)", 1000, 120000, 60000, 1000, format="%d ms")
     max_cost    = st.slider("Max Cost ($/1M tokens)", 0.1, 50.0, 10.0, 0.5, format="$%.1f")
 
     st.markdown('<div class="section-header">Tenant & Model Filter</div>', unsafe_allow_html=True)
@@ -889,8 +889,8 @@ if route_clicked:
         tc = {"tenant_id": tenant_id}
         if allowed_models:
             tc["allowed_models"] = allowed_models
-        # The service keeps the files and gives back an ID and a size for each one.
-        artifact_ids, file_tokens = [], 0
+        # The service keeps the files and gives back an ID for each one.
+        artifact_ids = []
         for uf in uploaded_files or []:
             try:
                 up = requests.post(f"{API_URL}/artifacts", params={"name": uf.name}, data=uf.getvalue(), timeout=60)
@@ -901,23 +901,18 @@ if route_clicked:
                 st.markdown(f'<div class="status-banner status-error">❌ {html.escape(uf.name)} could not be uploaded: {html.escape(up.text[:200])}</div>', unsafe_allow_html=True)
                 st.stop()
             artifact_ids.append(up.json()["artifact_id"])
-            file_tokens += up.json()["estimated_tokens"]
 
         est_input = max(1, int(len(prompt) / 4))
-        # Estimate output dynamically to show realistic latency instead of worst-case 1000 tokens
-        est_output = max(50, min(2000, est_input * 2))
-
         payload = {
             "prompt": prompt,
             "estimated_tokens": est_input,
-            "estimated_output_tokens": est_output,
             "request_constraints": {
                 "require_json":       req_json,
                 "require_ocr":        req_ocr,
                 "require_web_search": req_search,
                 "require_citations":  req_cite,
                 "max_latency_ms":     float(max_latency),
-                "max_cost_usd":       float(max_cost) * ((est_input + file_tokens + est_output) / 1_000_000.0),
+                "max_price_per_million_usd": float(max_cost),
             },
             "tenant_context": tc,
         }
