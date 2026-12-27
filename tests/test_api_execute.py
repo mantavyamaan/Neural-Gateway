@@ -162,3 +162,15 @@ def test_corrections_accept_every_label_the_screen_offers(client, monkeypatch, l
     body = {"prompt": "x", "primary_family": "chat", "domain": "general", "risk_tier": "low", **labels}
     assert client.post("/train_parser", json=body).status_code == 200
     assert added[0]["text"] == "x" and labels.items() <= added[0].items()
+
+
+def test_a_prompt_about_something_current_gets_a_web_search(client, openrouter):
+    for prompt, searches in (("What is the current price of gold?", True), ("What is electric current?", False)):
+        openrouter.asked.clear()
+        assert client.post("/execute", json={"prompt": prompt}, headers=KEY).status_code == 200
+        assert ("plugins" in openrouter.asked[0]) is searches
+
+
+def test_an_unknown_profile_is_refused(client):
+    answer = client.post("/route", json={"prompt": "Hi", "profile_name": "fastest"})
+    assert answer.status_code == 422 and "budget_first" in answer.text
