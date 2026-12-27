@@ -2,7 +2,9 @@
 FastAPI routes exposing the Neural Gateway as a service.
 
 Endpoints:
+    POST /artifacts      -> upload a file for a request, return its ID
     POST /route          -> run the full routing pipeline, return a RoutingDecision
+    POST /execute        -> carry out a decision through OpenRouter
     POST /outcome         -> feed an observed outcome back into Bayesian priors
     GET  /models           -> list the canonical registry (summary view)
     GET  /models/{name}     -> full registry entry for one model
@@ -15,9 +17,11 @@ import anyio
 from dataclasses import asdict
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Header, HTTPException, Depends, BackgroundTasks
+from fastapi import APIRouter, Body, Header, HTTPException, Depends, BackgroundTasks, Query, Request
 
 from app.api.schemas import (
+    ArtifactOut,
+    ExecuteRequest,
     ExecutionPlanOut,
     ModelSummaryOut,
     OutcomeIn,
@@ -41,11 +45,14 @@ from app.config import (
     ADMIN_API_KEY,
     ALLOW_SERVER_FILE_PATHS,
 )
+from app.core import artifact_store, plan_store
+from app.core.artifact_inspection import inspect_artifacts
+from app.core.execution import ModelUnavailable, NoAnswer, execute_plan
 from app.core.formatting import format_decision_summary
+from app.core.request_content import build_messages
 from app.core.router import record_outcome, route
 from app.core.database import get_all_models, get_model, upsert_model, delete_model, add_feedback
 from app.models.schemas import RequestConstraints, TenantContext
-from app.core.verifiers import ExecutionVerifier, SchemaVerifier
 import httpx
 
 router = APIRouter()
@@ -123,17 +130,41 @@ def _plan_to_out(plan) -> Optional[ExecutionPlanOut]:
         profile_used=plan.profile_used,
         explanation=plan.explanation,
         trace=trace,
+        verification_strategy=plan.verification_strategy,
     )
 
 
-@router.post("/route", response_model=RouteResponse)
-def route_request(payload: RouteRequest) -> RouteResponse:
+@router.post("/artifacts", response_model=ArtifactOut, status_code=201)
+async def upload_artifact(request: Request, name: str = Query(..., min_length=1, max_length=255)) -> ArtifactOut:
+    """Store one file, sent as the raw request body, for a later /route or /execute call."""
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > artifact_store.MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"The file is larger than {artifact_store.MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+
+    def _store() -> ArtifactOut:
+        saved = artifact_store.save(name, bytes(data))
+        profile = inspect_artifacts(files=[saved.path])[0]
+        return ArtifactOut(artifact_id=saved.artifact_id, name=saved.name, format=saved.format,
+                           estimated_tokens=profile.estimated_tokens)
+
+    try:
+        return await anyio.to_thread.run_sync(_store)
+    except artifact_store.ArtifactError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
+
+
+def _decide(payload: RouteRequest) -> plan_store.RoutedRequest:
+    """Route a request and remember the decision, so that /execute can carry it out."""
     if payload.files and not ALLOW_SERVER_FILE_PATHS:
         raise HTTPException(
             status_code=400,
-            detail="Server-local file paths are disabled; upload artifacts to a managed store and pass trusted IDs instead.",
+            detail="Server-local file paths are disabled; upload files to POST /artifacts and pass their `artifact_ids` instead.",
         )
     try:
+        artifacts = artifact_store.load(payload.artifact_ids or [])
+        paths = [*(a.path for a in artifacts), *(payload.files or [])]
         decision = route(
             prompt=payload.prompt,
             input_formats=payload.input_formats,
@@ -142,14 +173,21 @@ def route_request(payload: RouteRequest) -> RouteResponse:
             artifact_hints=payload.artifact_hints,
             request_constraints=_to_request_constraints(payload.request_constraints),
             tenant_context=_to_tenant_context(payload.tenant_context),
-            files=payload.files,
+            files=paths or None,
             profile_name=payload.profile_name,
             shadow_model=payload.shadow_model,
             registry=get_all_models(),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    routed = plan_store.RoutedRequest(request=payload, artifacts=artifacts, decision=decision)
+    plan_store.remember(routed)
+    return routed
 
+
+@router.post("/route", response_model=RouteResponse)
+def route_request(payload: RouteRequest) -> RouteResponse:
+    decision = _decide(payload).decision
     return RouteResponse(
         abstain=decision.abstain,
         escalate_to_human=decision.escalate_to_human,
@@ -159,75 +197,75 @@ def route_request(payload: RouteRequest) -> RouteResponse:
     )
 
 
+OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+# The provider or the model has a problem, so a backup model may still answer. Anything
+# else (a wrong key, no credit, a malformed request) would fail the same way again.
+_TRY_ANOTHER_MODEL = {404, 408, 429, 500, 502, 503, 504, 524, 529}
+
+
 @router.post("/execute", tags=["neural_gateway-gateway"])
-async def execute_route_proxy(payload: RouteRequest, x_openrouter_key: str = Header(...)):
-    """Data Plane endpoint: Route the prompt AND execute the LLM inference against OpenRouter."""
-    decision = await anyio.to_thread.run_sync(lambda: route(
-        prompt=payload.prompt,
-        input_formats=payload.input_formats,
-        estimated_tokens=payload.estimated_tokens,
-        estimated_output_tokens=payload.estimated_output_tokens,
-        artifact_hints=payload.artifact_hints,
-        request_constraints=_to_request_constraints(payload.request_constraints),
-        tenant_context=_to_tenant_context(payload.tenant_context),
-        files=payload.files,
-        profile_name=payload.profile_name,
-        shadow_model=payload.shadow_model,
-        registry=get_all_models(),
-    ))
-    
-    if decision.abstain or not decision.selected_plan:
+async def execute_route_proxy(payload: ExecuteRequest, x_openrouter_key: str = Header(...)):
+    """Data Plane endpoint: carry out a plan against OpenRouter.
+
+    With `plan_id`, exactly the plan that /route returned is run, on the same prompt, limits
+    and files. Without it, the request is routed first.
+    """
+    if payload.plan_id:
+        routed = plan_store.recall(payload.plan_id)
+        if routed is None:
+            raise HTTPException(status_code=410, detail="This plan has expired. Route the request again.")
+        if routed.request.prompt != payload.prompt:
+            raise HTTPException(status_code=409, detail="The prompt has changed since this plan was made. Route it again.")
+    else:
+        routed = await anyio.to_thread.run_sync(lambda: _decide(payload))
+
+    decision, plan = routed.decision, routed.decision.selected_plan
+    if decision.abstain or not plan:
         raise HTTPException(status_code=400, detail="Router abstained or no plan generated.")
-        
-    plan = decision.selected_plan
-    
-    async def call_openrouter(model_name: str) -> str:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {x_openrouter_key}",
-                    "HTTP-Referer": "https://neural_gateway-neural-gateway.local",
-                },
-                json={
-                    "model": model_name,
-                    "messages": [{"role": "user", "content": payload.prompt}]
-                }
-            )
+
+    constraints = _to_request_constraints(routed.request.request_constraints)
+    as_json = bool(decision.decision_record.get("task_summary", {}).get("requires_json"))
+    messages = await anyio.to_thread.run_sync(lambda: build_messages(routed.request.prompt, routed.artifacts, as_json))
+
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        async def call(model_name: str, chat: List[Dict[str, Any]], **options: Any) -> str:
+            body: Dict[str, Any] = {"model": model_name, "messages": chat, **options}
+            try:
+                resp = await client.post(
+                    OPENROUTER_CHAT_URL,
+                    headers={
+                        "Authorization": f"Bearer {x_openrouter_key}",
+                        "HTTP-Referer": "https://neural_gateway-neural-gateway.local",
+                    },
+                    json=body,
+                )
+            except httpx.TransportError as exc:
+                raise ModelUnavailable(type(exc).__name__) from exc
+            if resp.status_code in _TRY_ANOTHER_MODEL:
+                raise ModelUnavailable(f"OpenRouter error {resp.status_code}")
             if resp.status_code != 200:
                 raise HTTPException(status_code=502, detail=f"OpenRouter Error: {resp.text}")
-            return resp.json()["choices"][0]["message"]["content"]
+            data = resp.json()
+            # OpenRouter can also report a provider's failure inside a 200 answer.
+            content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
+            if not content:
+                raise ModelUnavailable(str((data.get("error") or {}).get("message") or "empty answer"))
+            return content
 
-    # Handle Frugal Cascade Execution
-    if plan.plan_type == "cascade" and plan.stage_routes:
-        cheap_model = plan.selected_model
-        fallback_model = plan.fallback_models[0] if plan.fallback_models else None
-        # Use verification_strategy set by router.py — NOT verifier_models (those are model names)
-        strategy = getattr(plan, "verification_strategy", None)
-        
-        response_text = await call_openrouter(cheap_model)
-        
-        # Verify
-        passed = True
-        if strategy == "ast_execution":
-            passed = ExecutionVerifier().verify(response_text)
-        elif strategy == "json_schema":
-            passed = SchemaVerifier().verify(response_text)
-            
-        if passed:
-            return {"status": "success", "model_used": cheap_model, "cascaded": False, "response": response_text}
-        else:
-            if not fallback_model:
-                raise HTTPException(status_code=500, detail="Verification failed and no fallback available.")
-            # Cascade to expensive model
-            escalated_response = await call_openrouter(fallback_model)
-            return {"status": "success", "model_used": fallback_model, "cascaded": True, "response": escalated_response}
-            
-    else:
-        # Standard Single-Shot Execution
-        model_name = plan.selected_model
-        response_text = await call_openrouter(model_name)
-        return {"status": "success", "model_used": model_name, "cascaded": False, "response": response_text}
+        options: Dict[str, Any] = {}
+        if as_json:
+            options["response_format"] = {"type": "json_object"}
+        if constraints.require_web_search:
+            options["plugins"] = [{"id": "web"}]
+
+        try:
+            result = await execute_plan(plan, messages, ask=lambda m, chat: call(m, chat, **options), ask_reviewer=call)
+        except NoAnswer as exc:
+            raise HTTPException(status_code=502, detail=f"No model could answer. {exc}") from exc
+
+    result["plan_id"] = plan.plan_id
+    result["needs_human_check"] = decision.escalate_to_human or any(r["passed"] is not True for r in result["reviews"])
+    return result
 
 
 @router.post("/outcome", status_code=202)

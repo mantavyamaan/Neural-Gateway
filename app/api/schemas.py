@@ -7,13 +7,20 @@ representation means the API shape can evolve independently of routing
 internals, and vice versa.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+# The labels a correction can use. They are the ones the router scores
+# (TASK_FAMILY_SIGNAL_MAP and DOMAIN_EXPERTISE_MAP in app/core/scoring.py).
+Family = Literal["chat", "coding", "reasoning", "mathematics", "vision", "ocr", "document_qa", "audio", "agent",
+                 "translation", "summarization", "extraction", "creative", "image_generation", "video_generation"]
+Domain = Literal["general", "software", "medical", "legal", "finance", "security", "crm", "hrm", "project", "accounts"]
 
 
 class RequestConstraintsIn(StrictModel):
@@ -58,7 +65,11 @@ class RouteRequest(StrictModel):
     tenant_context: Optional[TenantContextIn] = None
     files: Optional[List[str]] = Field(
         default=None,
-        description="Server-local file paths to inspect (already uploaded).",
+        description="Server-local file paths to inspect. Refused unless NEURAL_GATEWAY_ALLOW_SERVER_FILE_PATHS is on; use `artifact_ids`.",
+    )
+    artifact_ids: Optional[List[str]] = Field(
+        default=None,
+        description="IDs of files uploaded to POST /artifacts.",
     )
     profile_name: str = "balanced"
     shadow_model: Optional[str] = None
@@ -80,6 +91,20 @@ class RouteRequest(StrictModel):
             }
         },
     )
+
+
+class ExecuteRequest(RouteRequest):
+    plan_id: Optional[str] = Field(
+        default=None,
+        description="A plan from /route. It is carried out as it was shown. Without it, the request is routed first.",
+    )
+
+
+class ArtifactOut(StrictModel):
+    artifact_id: str
+    name: str
+    format: str
+    estimated_tokens: int
 
 
 class StageRouteOut(StrictModel):
@@ -110,6 +135,7 @@ class ExecutionPlanOut(StrictModel):
     profile_used: str
     explanation: Dict[str, Any]
     trace: Dict[str, Any]
+    verification_strategy: Optional[str] = None
 
 
 class RouteResponse(StrictModel):
@@ -145,16 +171,17 @@ class ModelSummaryOut(StrictModel):
 class FeedbackRequest(StrictModel):
     """Payload for submitting feedback on parser routing."""
     prompt: str = Field(..., description="The user's original prompt.")
-    correct_family: str = Field(..., description="The correct routing family.")
+    correct_family: Family = Field(..., description="The correct routing family.")
 
-from typing import Literal
 
 class TrainParserRequest(StrictModel):
-    prompt: str = Field(..., description="The prompt to train on")
-    primary_family: Literal['chat', 'translation', 'ocr', 'coding', 'audio', 'video_generation', 'reasoning', 'mathematics', 'image_generation', 'document_qa', 'agent', 'summarization']
-    domain: Literal['general', 'finance', 'medical', 'software', 'hrm', 'legal', 'security']
-    risk_tier: Literal['extreme', 'medium', 'high', 'low']
-    complexity: Literal['high', 'medium', 'low'] = Field(default="low", description="The target complexity tier")
+    prompt: str = Field(..., min_length=1, description="The prompt to train on")
+    primary_family: Family
+    domain: Domain
+    risk_tier: Literal["low", "medium", "high", "extreme"]
+    complexity: Literal["high", "medium", "low"] = Field(default="low", description="The target complexity tier")
+
+
 class PricingIn(StrictModel):
     input_cost: float = Field(default=0.0, ge=0.0)
     output_cost: float = Field(default=0.0, ge=0.0)

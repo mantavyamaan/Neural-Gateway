@@ -3,9 +3,7 @@ import requests
 import json
 import time
 import os
-import tempfile
-import re
-from openai import OpenAI
+import html
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -649,7 +647,7 @@ RISK_COLOR = {"low": "tag-green", "medium": "tag-orange", "high": "tag-red", "ex
 COMPLEXITY_COLOR = {"low": "tag-green", "medium": "tag-orange", "high": "tag-purple"}
 
 FAMILIES = ["chat", "coding", "reasoning", "mathematics", "vision", "ocr",
-            "document_qa", "audio", "agent", "translation", "summarization",
+            "document_qa", "audio", "agent", "translation", "summarization", "extraction", "creative",
             "image_generation", "video_generation"]
 DOMAINS = ["general", "software", "medical", "legal", "finance",
            "security", "crm", "hrm", "project", "accounts"]
@@ -693,19 +691,19 @@ def get_friendly_reason(raw_data):
     elif status == "no_feasible_models":
         dr = raw_data.get("decision_record", {})
         feas = dr.get("feasibility_reasons", {})
+        limits = (st.session_state.request or {}).get("request_constraints", {})
+        max_lat, max_cost = limits.get("max_latency_ms") or 0, limits.get("max_cost_usd") or 0
         
         # Check if all models failed due to latency or budget
         latency_failures = [v for v in feas.values() if isinstance(v, str) and v.startswith("estimated_latency_exceeds_sla")]
         budget_failures = [v for v in feas.values() if isinstance(v, str) and (v.startswith("estimated_cost_exceeds_budget") or v.startswith("exceeds_tenant_remaining_budget"))]
         
         if len(feas) > 0 and len(latency_failures) == len(feas):
-            est_lat = float(latency_failures[0].split(":")[1])
-            max_lat = max_lat_v if max_lat_v else 0
-            return f"The expected latency for the best available model is higher than your limits.\n\n- **Latency:** Estimated **{est_lat/1000:.1f}s** exceeds your cap of **{max_lat/1000:.1f}s**.\n\n*Increase the max latency slider in the sidebar to allow more capable models.*"
+            est_lat = min(float(v.split(":")[1]) for v in latency_failures)
+            return f"The expected latency for the fastest available model is higher than your limits.\n\n- **Latency:** Estimated **{est_lat/1000:.1f}s** exceeds your cap of **{max_lat/1000:.1f}s**.\n\n*Increase the max latency slider in the sidebar to allow more capable models.*"
         elif len(feas) > 0 and len(budget_failures) == len(feas):
-            est_cost = float(budget_failures[0].split(":")[1])
-            max_cost = max_cost_v if max_cost_v else 0
-            return f"The expected cost for the best available model is higher than your limits.\n\n- **Cost:** Estimated **${est_cost:.4f}** exceeds your cap of **${max_cost:.4f}**.\n\n*Increase the max cost slider in the sidebar to allow more capable models.*"
+            est_cost = min(float(v.split(":")[1]) for v in budget_failures)
+            return f"The expected cost for the cheapest available model is higher than your limits.\n\n- **Cost:** Estimated **${est_cost:.4f}** exceeds your cap of **${max_cost:.4f}**.\n\n*Increase the max cost slider in the sidebar to allow more capable models.*"
         
         msg = "No models in the registry can satisfy this request. The document may be too large, or no model supports the required features (e.g., Web Search, OCR).\n\n"
         if feas:
@@ -733,8 +731,8 @@ def get_friendly_reason(raw_data):
             if len(combined_reasons) > 5:
                 msg += f"- ...and {len(combined_reasons)-5} more.\n"
         return msg
-    elif status == "abstained":
-        return "The routing engine could not reach a confident decision. The winning candidate's confidence score was below the minimum threshold."
+    elif status == "policy_abstain":
+        return "The gateway's rules do not allow this request: " + str(raw_data["decision_record"].get("deny_reason", "")).replace("_", " ") + "."
     return f"Status code: `{status}`"
 
 
@@ -770,7 +768,7 @@ def model_pill(name, fallback=False):
 defaults = {
     "decision": None, "abstained": False, "status": "",
     "task_summary": None, "trace": None, "prompt": "",
-    "raw_data": None, "elapsed_ms": 0,
+    "raw_data": None, "elapsed_ms": 0, "request": None,
 }
 for k, v in defaults.items():
     if k not in st.session_state:
@@ -891,6 +889,20 @@ if route_clicked:
         tc = {"tenant_id": tenant_id}
         if allowed_models:
             tc["allowed_models"] = allowed_models
+        # The service keeps the files and gives back an ID and a size for each one.
+        artifact_ids, file_tokens = [], 0
+        for uf in uploaded_files or []:
+            try:
+                up = requests.post(f"{API_URL}/artifacts", params={"name": uf.name}, data=uf.getvalue(), timeout=60)
+            except requests.exceptions.RequestException:
+                st.markdown(f'<div class="status-banner status-error">❌ Cannot reach the API at <code>{API_URL}</code>. Is the FastAPI server running?</div>', unsafe_allow_html=True)
+                st.stop()
+            if up.status_code != 201:
+                st.markdown(f'<div class="status-banner status-error">❌ {html.escape(uf.name)} could not be uploaded: {html.escape(up.text[:200])}</div>', unsafe_allow_html=True)
+                st.stop()
+            artifact_ids.append(up.json()["artifact_id"])
+            file_tokens += up.json()["estimated_tokens"]
+
         est_input = max(1, int(len(prompt) / 4))
         # Estimate output dynamically to show realistic latency instead of worst-case 1000 tokens
         est_output = max(50, min(2000, est_input * 2))
@@ -905,28 +917,17 @@ if route_clicked:
                 "require_web_search": req_search,
                 "require_citations":  req_cite,
                 "max_latency_ms":     float(max_latency),
-                "max_cost_usd":       float(max_cost) * ((est_input + est_output) / 1_000_000.0),
+                "max_cost_usd":       float(max_cost) * ((est_input + file_tokens + est_output) / 1_000_000.0),
             },
             "tenant_context": tc,
         }
-
-        saved_file_paths = []
-        if uploaded_files:
-            import uuid
-            upload_dir = os.path.abspath(os.path.join("data", "uploads"))
-            os.makedirs(upload_dir, exist_ok=True)
-            for uf in uploaded_files:
-                file_id = uuid.uuid4().hex
-                ext = os.path.splitext(uf.name)[1]
-                fp = os.path.join(upload_dir, file_id + ext)
-                with open(fp, "wb") as f:
-                    f.write(uf.getbuffer())
-                saved_file_paths.append(fp)
-            payload["files"] = saved_file_paths
+        if artifact_ids:
+            payload["artifact_ids"] = artifact_ids
 
         with st.spinner("🧠 Analyzing task & scoring models across the registry…"):
             start_time = time.time()
             try:
+                st.session_state.request = payload
                 resp = requests.post(f"{API_URL}/route", json=payload, timeout=60.0)
                 elapsed = (time.time() - start_time) * 1000
 
@@ -939,36 +940,6 @@ if route_clicked:
                     st.session_state.trace        = data.get("decision_record", {}).get("pipeline_trace", {}) or {}
                     st.session_state.raw_data     = data
                     st.session_state.prompt       = prompt
-                    
-                    # Prepare the final prompt for the LLM (injecting file contents)
-                    multimodal_content = [{"type": "text", "text": prompt}]
-                    if uploaded_files:
-                        import fitz, base64, mimetypes
-                        for uf in uploaded_files:
-                            try:
-                                uf.seek(0)
-                                ext = uf.name.lower().split('.')[-1]
-                                mime_type, _ = mimetypes.guess_type(uf.name)
-                                
-                                if ext == "pdf":
-                                    doc = fitz.open(stream=uf.read(), filetype="pdf")
-                                    text = "\\n".join([page.get_text() for page in doc])
-                                    multimodal_content[0]["text"] += f"\\n\\n--- Content of {uf.name} ---\\n{text}"
-                                elif mime_type and mime_type.startswith("image/"):
-                                    b64 = base64.b64encode(uf.read()).decode('utf-8')
-                                    multimodal_content.append({
-                                        "type": "image_url",
-                                        "image_url": {"url": f"data:{mime_type};base64,{b64}"}
-                                    })
-                                else:
-                                    multimodal_content[0]["text"] += f"\\n\\n--- Content of {uf.name} ---\\n{uf.read().decode('utf-8', errors='ignore')}"
-                            except Exception:
-                                pass
-                                
-                    if len(multimodal_content) == 1:
-                        st.session_state.final_llm_prompt = multimodal_content[0]["text"]
-                    else:
-                        st.session_state.final_llm_prompt = multimodal_content
                     st.session_state.elapsed_ms   = elapsed
                 else:
                     st.session_state.decision  = None
@@ -1004,13 +975,22 @@ elif st.session_state.decision:
     elapsed_ms   = st.session_state.elapsed_ms
 
     # Success banner
-    selected_short = decision.get("selected_model", "N/A").split("/")[-1]
+    # A plan with several stages has a model for each stage and no single one.
+    stage_models = [(sr["stage_name"], sr["selected_model"]) for sr in decision.get("stage_routes", [])]
+    if decision.get("selected_model"):
+        plan_models = [decision["selected_model"]]
+    else:
+        plan_models = list(dict.fromkeys(m for _, m in stage_models))
+    selected_short = " → ".join(m.split("/")[-1] for m in plan_models) or "N/A"
     st.markdown(f"""
     <div class="status-banner status-success">
         ✅ <strong>Routing Successful</strong> — Decision made in <strong>{elapsed_ms:.0f}ms</strong>
         &nbsp;·&nbsp; Routing to <strong>{selected_short}</strong>
     </div>
     """, unsafe_allow_html=True)
+
+    if (st.session_state.raw_data or {}).get("escalate_to_human"):
+        st.markdown('<div class="status-banner status-warning">👤 <strong>A person should check this one.</strong> The router is not sure enough about the task or the model, or the task is a sensitive one.</div>', unsafe_allow_html=True)
 
     # ── Top Metrics ──
     mc1, mc2, mc3, mc4 = st.columns(4)
@@ -1019,8 +999,8 @@ elif st.session_state.decision:
         st.markdown(f"""
         <div class="metric-card">
             <div class="metric-icon">🎯</div>
-            <div class="metric-label">Selected Model</div>
-            <div class="metric-value highlight" style="font-size:1.1rem;">{decision.get("selected_model","N/A").split("/")[-1]}</div>
+            <div class="metric-label">{"Selected Models" if len(plan_models) > 1 else "Selected Model"}</div>
+            <div class="metric-value highlight" style="font-size:1.1rem;">{selected_short}</div>
         </div>
         """, unsafe_allow_html=True)
 
@@ -1072,6 +1052,9 @@ elif st.session_state.decision:
         if fallbacks:
             pills = "".join(model_pill(f, fallback=True) for f in fallbacks)
             fallback_html = f'<p style="color:#8b949e;font-size:0.78rem;text-transform:uppercase;letter-spacing:1.5px;margin-top:16px;margin-bottom:8px;font-weight:600;">Fallback Chain</p><div>{pills}</div>'
+        if len(plan_models) > 1:
+            pills = "".join(f'<div style="margin-bottom:6px;">{tag(name, "tag-blue")} {model_pill(m)}</div>' for name, m in stage_models)
+            fallback_html = f'<p style="color:#8b949e;font-size:0.78rem;text-transform:uppercase;letter-spacing:1.5px;margin-top:16px;margin-bottom:8px;font-weight:600;">Stages</p>{pills}' + fallback_html
         complexity_alert = ""
         if complexity == "high":
             complexity_alert = '<div style="background:rgba(139,92,246,0.1);border:1px solid rgba(139,92,246,0.25);border-radius:10px;padding:12px 16px;font-size:0.85rem;color:#a78bfa;margin-bottom:14px;">🧩 <strong>High-Complexity Task Detected</strong> — Router prioritized frontier reasoning models.</div>'
@@ -1166,7 +1149,7 @@ elif st.session_state.decision:
     <div class="ng-card">
         <p style="font-weight:700;font-size:1rem;color:#e6edf3;margin:0 0 10px 0;">🎓 Correct the Semantic Parser</p>
         <div class="ng-divider"></div>
-        <div class="feedback-note">If the router misclassified your task, submit the correct labels here. The KNN memory matrix will be instantly rebuilt with your correction.</div>
+        <div class="feedback-note">If the router misclassified your task, submit the correct labels here. The parser is retrained with your correction in the background, which takes a moment.</div>
     </div>
     """, unsafe_allow_html=True)
     with st.container():
@@ -1193,26 +1176,25 @@ elif st.session_state.decision:
                         "X-Neural-Gateway-Admin-Key": os.getenv("NEURAL_GATEWAY_ADMIN_API_KEY", "")
                     })
                     if r.status_code == 200:
-                        st.toast("✅ Training example submitted — engine updated!", icon="🎉")
+                        st.toast("✅ Correction received — the parser is retraining", icon="🎉")
                         st.balloons()
                     else:
-                        st.error("Failed to submit feedback.")
+                        st.error(f"Failed to submit feedback: {r.text[:200]}")
                 except Exception as e:
                     st.error(f"Error: {e}")
 
     # ── Stage 2: LLM Execution ──
-    selected_model_id = decision.get("selected_model", "")
-    model_pill_html = f'<span class="model-pill" style="display:inline-flex;margin-left:4px;">⚡ {selected_model_id.split("/")[-1]}</span>' if selected_model_id else ""
+    model_pill_html = "".join(f'<span class="model-pill" style="display:inline-flex;margin-left:4px;">⚡ {m.split("/")[-1]}</span>' for m in plan_models)
     st.markdown(f"""
     <div class="ng-card">
         <p style="font-weight:700;font-size:1rem;color:#e6edf3;margin:0 0 10px 0;">⚡ Stage 2 — Generate Response</p>
         <div class="ng-divider"></div>
-        <div class="feedback-note">Execute the routed request directly via OpenRouter using the selected model. Enter your API key in the sidebar to enable this.</div>
+        <div class="feedback-note">Carry out this exact plan via OpenRouter, with the same limits and files. Enter your API key in the sidebar to enable this.</div>
         <p style="color:#8b949e;font-size:0.9rem;margin:14px 0 0 0;">Will execute using: {model_pill_html}</p>
     </div>
     """, unsafe_allow_html=True)
 
-    gen_clicked = st.button("🚀 Generate with Selected Model", use_container_width=True)
+    gen_clicked = st.button("🚀 Generate with Selected Model" if len(plan_models) == 1 else "🚀 Generate with Selected Models", use_container_width=True)
 
     if gen_clicked:
         if not openrouter_key:
@@ -1220,31 +1202,32 @@ elif st.session_state.decision:
         else:
             with st.spinner(f"Executing request through neural gateway backend..."):
                 try:
-                    import html
-                    payload = {
-                        "prompt": st.session_state.prompt,
-                        "estimated_tokens": int(len(st.session_state.prompt) / 4),
-                    }
-                    req_constraints = {}
-                    if hasattr(st.session_state, 'req_constraints'):
-                        req_constraints = st.session_state.req_constraints
-                    if req_constraints:
-                        payload["request_constraints"] = req_constraints
+                    # The plan's ID makes the service run what is shown above instead of choosing again.
+                    payload = {**st.session_state.request, "plan_id": decision["plan_id"]}
                     start_t = time.time()
-                    r = requests.post(f"{API_URL}/execute", json=payload, headers={"x-openrouter-key": openrouter_key})
+                    r = requests.post(f"{API_URL}/execute", json=payload, headers={"x-openrouter-key": openrouter_key}, timeout=900)
                     end_t = time.time()
                     if r.status_code == 200:
                         data = r.json()
                         exec_ms = int((end_t - start_t) * 1000)
                         st.markdown(f'<div class="status-banner status-success">✅ Generation complete in {exec_ms}ms.</div>', unsafe_allow_html=True)
                         final_text = data.get("response", "")
-                        safe_text = html.escape(final_text).replace("\\n", "<br>")
+                        safe_text = html.escape(final_text).replace("\n", "<br>")
                         st.markdown(f'<div class="llm-output">{safe_text}</div>', unsafe_allow_html=True)
+                        if data.get("needs_human_check"):
+                            st.warning("A person should check this answer before it is used.")
+                        for review in data.get("reviews", []):
+                            verdict = {True: "✅ no problems found", False: "❌ problems found"}.get(review["passed"], "❔ no clear verdict")
+                            st.markdown(f"**Review by {review['model'].split('/')[-1]}:** {verdict}")
+                            if review["problems"]:
+                                st.text(review["problems"])
                         if data.get("multi_stage"):
                             with st.expander("Multi-Stage Trace"):
                                 st.json(data.get("stages", []))
                         if data.get("cascaded"):
-                            st.info(f"Cascaded to fallback model: {data.get('model_used')}")
+                            st.info(f"The cheap model's answer failed its check, so a backup model answered: {data.get('model_used')}")
+                        elif data.get("used_backup"):
+                            st.info(f"The selected model was not available, so a backup model answered: {data.get('model_used')}")
                     else:
                         safe_err = html.escape(r.text)
                         st.markdown(f'<div class="status-banner status-error">❌ Execution failed: {r.status_code} {safe_err}</div>', unsafe_allow_html=True)
