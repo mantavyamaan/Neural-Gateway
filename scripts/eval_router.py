@@ -9,9 +9,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 # Use parse_task_request (full pipeline) NOT parse_prompt_to_semantic_struct (embedding only)
+from app.core.database import init_db
 from app.core.semantic_parser import parse_task_request
 
 def main():
+    init_db()  # the parser looks up corrections in the database
     golden = json.loads((Path(__file__).resolve().parents[1] / 'data' / 'golden_eval.json').read_text(encoding='utf-8'))
     fam_hits = risk_hits = dom_hits = 0
     total = len(golden)

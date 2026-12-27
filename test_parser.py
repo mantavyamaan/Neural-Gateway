@@ -1,11 +1,11 @@
 import json
-from app.core.llm_parser import call_llm_parser
+from app.core.embedding_parser import parse_prompt_to_semantic_struct
 
 prompt = "generate an image of me playing soccer"
 
-print("Calling LLM Parser...")
+print("Calling the parser...")
 try:
-    res = call_llm_parser(prompt, [], 10, [])
+    res = parse_prompt_to_semantic_struct(prompt)
     print("Parsed Result:")
     print(json.dumps(res.__dict__, indent=2))
 except Exception as e:

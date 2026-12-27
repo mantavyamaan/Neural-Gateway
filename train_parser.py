@@ -93,4 +93,4 @@ if __name__ == "__main__":
             pass
             
     print(f"✅ Successfully trained Neural Gateway with {inserted} new edge cases!")
-    print("The local LLM Parser will now dynamically sample from this memory bank on every request.")
+    print("A prompt that matches one of these exactly now gets its corrected kind of task.")
