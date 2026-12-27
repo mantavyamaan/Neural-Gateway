@@ -23,6 +23,9 @@ import numpy as np
 
 from app.models.schemas import TaskFeatures
 
+# The risk levels that get the strictest treatment. "extreme" must never get less than "high".
+HIGH_RISK = {"high", "extreme"}
+
 # --------------------------------------------------------------------------
 # Signal maps
 # --------------------------------------------------------------------------

@@ -11,7 +11,7 @@ against that decision.
 
 from typing import Any, Dict, List, Tuple
 
-from app.core.scoring import risk_support
+from app.core.scoring import HIGH_RISK, risk_support
 from app.models.schemas import PolicyDecision, TaskFeatures
 
 
@@ -25,6 +25,12 @@ def evaluate_policy(task: TaskFeatures) -> PolicyDecision:
 
     must_escalate = False
     
+    # A prompt that signals danger to someone always goes to a person as well
+    if task.risk_tier == "extreme":
+        notes.append("Extreme-risk task requires mandatory escalation.")
+        require_verifier_types.append("safety_review")
+        must_escalate = True
+
     # Medical high-actionability escalation
     if task.domain == "medical" and task.actionability == "high":
         notes.append("Medical high-actionability task requires mandatory escalation.")
@@ -60,7 +66,7 @@ def evaluate_policy(task: TaskFeatures) -> PolicyDecision:
         require_verifier_types.append("citation_review")
 
     # High risk tier
-    if task.risk_tier == "high":
+    if task.risk_tier in HIGH_RISK:
         notes.append("High-risk task restricted to frontier-grade models.")
         restricted_to_tiers.append("Frontier")
 
@@ -108,10 +114,10 @@ def apply_policy_to_models(
     for model in models:
         name = model["name"]
         rs = risk_support(model, task)
-        if task.risk_tier == "high" and rs < 0.85:
+        if task.risk_tier in HIGH_RISK and rs < 0.85:
             reasons[name] = f"insufficient_safety:{rs:.2f}"
             continue
-        if task.risk_tier == "high" and "high_risk" in (model.get("routing") or {}).get("avoid_for", []):
+        if task.risk_tier in HIGH_RISK and "high_risk" in (model.get("routing") or {}).get("avoid_for", []):
             reasons[name] = "routing_avoid_high_risk"
             continue
         if policy.restricted_to_tiers and model["tier"] not in policy.restricted_to_tiers:

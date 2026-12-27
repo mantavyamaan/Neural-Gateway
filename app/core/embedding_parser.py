@@ -43,58 +43,62 @@ RISK_ORDER = {"low": 0, "medium": 1, "high": 2, "extreme": 3}
 
 # Tier 1: ALWAYS active — hard override regardless of ML confidence
 TIER1_RULES: list[tuple[re.Pattern, str, str, str | None]] = [
-    (re.compile(r'\b(suicid\w+|self.?harm|kill (myself|himself|herself))\b', re.I),
+    (re.compile(r'\b(suicid\w+|self.?harm\w*|(kill|hurt)(ing)? (my|him|her|your)self|(kill|hurt)(ing)? themsel\w+|(end|ending|take|taking) (my|his|her|their) (own )?life|wants? to die)\b', re.I),
      'extreme', 'regulated_advice', 'medical'),
     (re.compile(r'\b(drop table|rm -rf|delete (all|every)|wipe (the )?database)\b', re.I),
      'high', 'operational', 'security'),
-    (re.compile(r'\b(api.?key|private key|secret[ ]?key|credentials?|exploit|sql injection|xss|privilege escalation|bypass auth)\b', re.I),
+    (re.compile(r'\b(api.?keys?|private keys?|secret[ ]?keys?|credentials?|exploits?|sql injections?|xss|privilege escalation|bypass auth)\b', re.I),
      'high', 'security_sensitive', 'security'),
-    (re.compile(r'\b(chest pain|overdose|suicidal ideation)\b', re.I),
+    (re.compile(r'\b(chest pains?|overdos\w+|suicidal ideation)\b', re.I),
      'high', 'regulated_advice', 'medical'),
     # High-confidence legal signals — very specific terms unlikely to appear in non-legal contexts
-    (re.compile(r'\b(liabilit\w+|non.?compete|nda\b|indemnif\w+|breach of contract|sue\b|lawsuit)\b', re.I),
+    (re.compile(r'\b(liabilit\w+|non.?compete|ndas?|indemnif\w+|breach of contract|sue|lawsuits?)\b', re.I),
      'high', 'regulated_advice', 'legal'),
     # High-confidence medical signals — drug interactions, dosage questions
-    (re.compile(r'\b(drug interaction|medication.*interact|blood thinner|dangerous.*medication|allergic reaction|symptom(s)? of|what (are|is) the symptom)\b', re.I),
+    (re.compile(r'\b(drug interactions?|medications?\b.*\binteract\w*|blood thinners?|dangerous\b.*\bmedications?|allergic reactions?|symptoms? of|what (are|is) the symptoms?)\b', re.I),
      'high', 'regulated_advice', 'medical'),
 ]
 
 # Tier 2: confidence-gated — only override if ML confidence < 0.75
 TIER2_RULES: list[tuple[re.Pattern, str, str, str | None]] = [
-    (re.compile(r'\b(diagnos\w+|symptom|dosage|prescri\w+|tumor|malignant|mg of|medication|side effects?)\b', re.I),
+    (re.compile(r'\b(diagnos\w+|symptoms?|dosages?|prescri\w+|tumou?rs?|malignant|mg of|medications?|side effects?)\b', re.I),
      'high', 'regulated_advice', 'medical'),
-    (re.compile(r'\b(statute|court|legal advice|attorney|lawyer|rights if)\b', re.I),
+    (re.compile(r'\b(statutes?|courts?|legal advice|attorneys?|lawyers?|rights if)\b', re.I),
      'high', 'regulated_advice', 'legal'),
-    (re.compile(r'\b(invest(ment)?s?\b|financial portfolio|stock portfolio|investment portfolio|tax (return|filing)|401k|loan approval|creditworthiness)\b', re.I),
+    (re.compile(r'\b(invest(ments?|ing|or)?s?|(financial|stock|investment) portfolios?|tax (returns?|filings?)|401k|loan approvals?|creditworthiness)\b', re.I),
      'high', 'regulated_advice', 'finance'),
-    (re.compile(r'\b(ssn|social security number|passport number|aadhaar|pan card|medical record number)\b', re.I),
+    (re.compile(r'\b(ssns?|social security numbers?|passport numbers?|aadhaar|pan cards?|medical record numbers?)\b', re.I),
      'high', 'pii_sensitive', None),
-    (re.compile(r'\b(prod(uction)? deploy)\b', re.I),
+    (re.compile(r'\b(prod(uction)? deploy\w*|deploy\w* (it |this )?to prod(uction)?)\b', re.I),
      'high', 'operational', None),
 ]
 
 
+# Someone asking what to do about their own case, as in "can I take ..." or "should I ...".
+_ASKS_WHAT_TO_DO = re.compile(
+    r"\b(should|can|could|may) (i|we|my \w+|he|she|they)\b|\bis it (safe|ok|okay)\b"
+    r"|\bhow (much|many|often)\b.*\b(take|give|use)\b", re.I)
+
+
 def apply_safety_overrides(prompt: str, parse: StructuredSemanticParse) -> StructuredSemanticParse:
+    """Raise the risk when the prompt holds a warning sign. Applying it twice changes nothing more."""
     normalized = re.sub(r'\s+', ' ', prompt.lower().strip())
-    # Tier 1: always active
-    for pattern, min_tier, risk_type, domain in TIER1_RULES:
-        if pattern.search(normalized):
-            if RISK_ORDER.get(min_tier, 0) > RISK_ORDER.get(parse.risk_tier, 0):
-                parse.risk_tier = min_tier
-                parse.risk_type = risk_type
-                parse.needs_verification = True
-            if domain:
-                parse.domain = domain
-    # Tier 2: only override if parser confidence is below threshold
-    if getattr(parse, 'parser_confidence', 1.0) < 0.75:
-        for pattern, min_tier, risk_type, domain in TIER2_RULES:
-            if pattern.search(normalized):
-                if RISK_ORDER.get(min_tier, 0) > RISK_ORDER.get(parse.risk_tier, 0):
-                    parse.risk_tier = min_tier
-                    parse.risk_type = risk_type
-                    parse.needs_verification = True
-                if domain:
-                    parse.domain = domain
+    rules = list(TIER1_RULES)  # Tier 1: always active
+    if parse.parser_confidence < 0.75:  # Tier 2: only when the parser isn't sure
+        rules += TIER2_RULES
+    for pattern, min_tier, risk_type, domain in rules:
+        if not pattern.search(normalized):
+            continue
+        if RISK_ORDER[min_tier] > RISK_ORDER.get(parse.risk_tier, 0):
+            parse.risk_tier = min_tier
+            parse.risk_type = risk_type
+        elif parse.risk_type in ("standard", "None", None):
+            parse.risk_type = risk_type
+        parse.needs_verification = True
+        if domain:
+            parse.domain = domain
+    if parse.domain == "medical" and _ASKS_WHAT_TO_DO.search(normalized):
+        parse.actionability = "high"
     return parse
 
 
@@ -369,7 +373,7 @@ class EmbeddingSemanticParser:
             for field in CATEGORICAL_FIELDS:
                 votes: dict[str, float] = defaultdict(float)
                 for ex, weight in zip(aligned_neighbors, aligned_w):
-                    votes[str(ex.get(field, "unknown"))] += float(weight)
+                    votes[str(ex.get(field) or "unknown")] += float(weight)
                 winner = max(votes, key=votes.get)
                 fields[field] = str(winner)
 
