@@ -4,21 +4,25 @@
 
 Neural Gateway is a smart "traffic controller" for AI language models.
 
-Imagine you have access to many different AI models — GPT-4, Claude, a local LLaMA model, and so on. Each one has different strengths:
+Imagine you have access to many different AI models, such as GPT, Claude, Gemini and Llama models. Each one has different strengths:
 
-- Some are very smart but expensive (like GPT-5.5).
-- Some are cheaper but less capable (like GPT-3.5).
-- Some are free but slow (like a local model running on your own computer).
+- Some are very capable but expensive.
+- Some are cheaper but less capable.
+- Some are quick, and some are slow.
 
-Normally, you would have to decide which model to use for every question. Neural Gateway removes that burden. You simply type your prompt, press "Run Route", and Neural Gateway automatically:
+Normally, you would have to decide which model to use for every question. Neural Gateway takes over that choice. You use it in two steps.
 
-1. Analyses your prompt.
-2. Compares every available model on quality, cost, and speed.
-3. Runs a statistical simulation to predict which model will most likely give the best answer.
-4. Sends your prompt to that winning model.
-5. Returns the answer to you, along with details about why that model was chosen.
+**Step one, "⚡ Route Request".** You type your prompt and press the button. Neural Gateway:
 
-In short: Neural Gateway = a router that always tries to pick the best AI model for your specific question, automatically.
+1. Works out what kind of task your prompt is.
+2. Compares the available models on quality, cost, speed and reliability.
+3. Picks the model with the best overall score.
+4. Runs a statistical simulation to see how sure it can be about that pick.
+5. Shows you the pick, along with details about why that model was chosen.
+
+**Step two, "🚀 Generate with Selected Model".** Neural Gateway sends your prompt to a model through OpenRouter, with your own OpenRouter key, and shows you the answer.
+
+In short: Neural Gateway = a router that tries to pick the best AI model for your specific question, and tells you how sure it is.
 
 ---
 
@@ -26,36 +30,42 @@ In short: Neural Gateway = a router that always tries to pick the best AI model 
 
 The core idea behind Neural Gateway can be summarised in one sentence:
 
-> "Don't guess which model is best — measure, simulate, and then decide."
+> "Don't guess which model is best — compare, simulate, and then decide."
 
-The system balances three competing goals:
+The system balances several competing goals. The main ones are:
 
 | Goal | Meaning | Example |
 |---|---|---|
-| **Quality** | How good the model's answers usually are | GPT-4 scores 0.94 out of 1.0 |
-| **Cost** | How much money each request costs | $0.0012 per request |
-| **Throughput** | How fast the model responds | 120 tokens per second |
+| **Quality** | How good the model is expected to be at this kind of task | 0.86 out of 1.0 |
+| **Cost** | How much money the request is expected to cost | $0.0012 per request |
+| **Speed** | How quickly the model is expected to respond | 2,100 ms |
+| **Reliability** | How rarely the model is expected to fail | 0.99 out of 1.0 |
 
-These goals fight against each other — the best model is usually the most expensive one. Neural Gateway solves this conflict using two classic techniques from mathematics and statistics:
+These goals fight against each other: the best model is usually one of the more expensive ones. Neural Gateway solves this conflict in three moves:
 
-1. **Pareto Frontier** — throw away every model that is strictly worse than another (worse quality AND higher cost). Only the "elite" models survive.
-2. **Thompson Sampling (Monte-Carlo simulation)** — run ~1,500 quick simulated "competitions" between the elite models, adding a bit of random noise each time (because real-world quality is never perfectly predictable). The model that wins the most simulated competitions is chosen.
+1. **Pareto Frontier** — throw away every model that another model beats: at least as good on every measure, and clearly better on at least one. The models that are left form the shortlist.
+2. **Utility score** — combine quality, cost, speed, reliability and three other measures into one number for each model. The model with the highest number is the pick.
+3. **Thompson Sampling (Monte-Carlo simulation)** — run 1,500 quick simulated "competitions" between the shortlisted models, adding a bit of random noise each time, because real-world quality is never perfectly predictable. The share of competitions that the pick wins is the **confidence**.
 
-This is the same family of ideas used in casino "multi-armed bandit" problems: how do you pick the best slot machine when you're not 100% sure which one pays out the most?
+So the utility score chooses the model, and the simulation says how sure the system is about that choice.
+
+The simulation comes from the same family of ideas used in casino "multi-armed bandit" problems: how do you pick the best slot machine when you're not 100% sure which one pays out the most?
 
 ---
 
 ## 3. System Architecture — The Building Blocks
 
-The project is built on FastAPI (a modern Python web framework) and has five major components:
+The backend is built on FastAPI (a modern Python web framework), and the screen you see is built with Streamlit. These are the main parts:
 
 | # | Component | File | Job in One Sentence |
 |---|---|---|---|
-| 1 | Web API / Router | `app/core/router.py` | Receives the request, coordinates everything, returns the answer. |
-| 2 | Model Registry (Database) | `app/core/database.py` + `models/*.json` | Knows every available model and its quality/cost/speed stats. |
-| 3 | Embedding Parser | ONNX model (`embedding.onnx`) | Converts your text prompt into a numerical vector so it can be compared mathematically. |
-| 4 | Scoring Engine | `app/core/scoring.py` | Builds the Pareto frontier and runs the Thompson Sampling simulation. |
-| 5 | LLM Client | OpenAI / local subprocess | Actually sends your prompt to the winning model and gets the answer back. |
+| 1 | Screen | `frontend.py` | Takes your prompt and settings, and shows the decision and the answer. |
+| 2 | Web API | `app/api/routes.py` | Receives each request, and calls the chosen model through OpenRouter. |
+| 3 | Router | `app/core/router.py` | Runs the whole decision, step by step. |
+| 4 | Model Registry (Database) | `app/core/database.py`, filled by `app/core/openrouter_sync.py` and `app/core/benchmark_sync.py` | Knows every available model and its quality, cost and speed figures. |
+| 5 | Prompt Parser | `app/core/embedding_parser.py` and `app/core/semantic_parser.py` | Turns your prompt into numbers and works out what kind of task it is. |
+| 6 | Filters | `app/core/feasibility.py` and `app/core/policy.py` | Remove the models that can't do the task or aren't allowed to. |
+| 7 | Scoring Engine | `app/core/scoring.py` | Builds the Pareto frontier, scores the models and runs the simulation. |
 
 ---
 
@@ -63,189 +73,245 @@ The project is built on FastAPI (a modern Python web framework) and has five maj
 
 This section walks through everything that happens between the moment you press the button and the moment you see the answer.
 
-### Step 1 — The User Clicks "Run Route"
+### Step 1 — You Press "Route Request"
 
-The front-end collects two things:
+The screen collects:
 
 - The prompt you typed (e.g., "Explain photosynthesis").
-- Your API key (needed to talk to providers like OpenAI).
+- The settings in the sidebar, such as JSON mode, web search, the longest wait and the highest cost you accept, and which models are allowed.
 
-It then sends an HTTP POST request to the backend:
+It then sends an HTTP POST request to the backend. Shortened, it looks like this:
 
 ```
-POST http://127.0.0.1:8080/route
+POST http://127.0.0.1:8000/route
 {
   "prompt": "Explain photosynthesis",
-  "api_key": "sk-...your-key..."
+  "estimated_tokens": 5,
+  "estimated_output_tokens": 50,
+  "request_constraints": { "max_latency_ms": 30000, "max_cost_usd": 0.00055 },
+  "tenant_context": { "tenant_id": "tenant-ui-demo" }
 }
 ```
 
-Think of this as dropping a letter into a mailbox — the letter contains your question and your "permission slip" (the API key).
+Think of this as dropping a letter into a mailbox: the letter contains your question and your conditions. There is no API key in it, because choosing a model doesn't need one.
 
-### Step 2 — API Key Validation
+### Step 2 — Checking the Request and the Keys
 
-The very first thing the server does is a guard check:
+The server first checks that the request has the right shape. A field it doesn't know, or a value of the wrong kind, is refused with a 422 error before any work starts.
 
-```python
-if not request.api_key or len(request.api_key.strip()) == 0:
-    raise HTTPException(status_code=401, detail="API key missing")
-```
+Which key is needed depends on what you ask for:
 
-- If **no** → the request is rejected immediately with a 401 Unauthorized error. Nothing else runs.
-- If **yes** → the key is kept in memory (never saved to disk) and will be handed to the LLM provider later.
+| What you do | Key needed | Without it |
+|---|---|---|
+| Route a prompt (`/route`) | None | — |
+| Get an answer (`/execute`) | Your OpenRouter key, in the `x-openrouter-key` header | 422 error, and nothing else runs |
+| Add or delete a model, or report an outcome (`POST /models`, `DELETE /models/{name}`, `/outcome`) | The admin key, in the `x-neural-gateway-admin-key` header | 503 if the server has no admin key set, 401 if the key is wrong |
 
-Why this matters: without this check, the system would do all the expensive routing work only to fail at the very last step when calling the model. Checking first = failing fast = better user experience.
+Your OpenRouter key is used for the call to OpenRouter and is not saved in the database or in a file.
 
 ### Step 3 — Loading the Model Registry (Database)
 
-Next, `init_db()` makes sure the system knows what models exist. Each model entry looks like this:
+The registry is a small SQLite database that knows which models exist. It is filled when the server starts:
+
+1. `init_db()` creates the tables if they don't exist yet.
+2. The current list of models and prices is fetched from OpenRouter and saved. If OpenRouter can't be reached, the models saved earlier are used.
+3. In the background, extra signals (what each model's public description and tags say it is good at) are added to the scores.
+
+Each model entry is a JSON record. Shortened, it looks like this:
 
 ```json
 {
-  "id": "gpt-4-turbo",
-  "quality": 0.94,
-  "cost": 0.0012,
-  "throughput": 120,
-  "provider": "openai",
-  "endpoint": "https://api.openai.com/v1/chat/completions"
+  "name": "openai/gpt-4o-mini",
+  "provider": "Openai",
+  "tier": "Mid",
+  "context": { "window": 128000 },
+  "pricing": { "input_cost": 0.15, "output_cost": 0.6, "relative_cost_score": 0.015 },
+  "performance": { "coding": 0.82, "reasoning": 0.74, "summarization": 0.74 },
+  "ops_static": { "latency_score": 0.7, "reliability": 0.99 },
+  "ops_dynamic": { "recent_latency_ms": 1335.6, "tokens_per_sec": 124.2 },
+  "priors": { "global": { "alpha": 14.0, "beta": 6.0 } },
+  "evidence": { "eligible_for_auto_route": true }
 }
 ```
 
 | Field | Simple Meaning |
 |---|---|
-| `id` | The model's name/identifier. |
-| `quality` | A score from 0 to 1 — how good this model's answers usually are. |
-| `cost` | Price per request (in dollars). Lower is better. |
-| `throughput` | How many tokens per second it can produce. Higher = faster. |
-| `provider` | Who runs the model (OpenAI, local, etc.). |
-| `endpoint` | The web address (or local path) used to call it. |
+| `name` | The model's OpenRouter name. |
+| `tier` | A rough class: Frontier, Mid or Economy. |
+| `context` | How much text the model can read at once, in tokens. |
+| `pricing` | Price in dollars per million tokens, and a cost score from 0 to 1. |
+| `performance` | Scores from 0 to 1 for each kind of task. |
+| `ops_static`, `ops_dynamic` | Speed, reliability and load figures. |
+| `priors` | What the system believes about the model's quality so far. Reported outcomes update it. |
+| `evidence` | Whether there is enough information about the model to pick it automatically. |
+
+**Where the numbers come from:** the prices and context sizes come from OpenRouter. The quality scores start from the model's tier, and are adjusted with benchmark figures where OpenRouter lists them and with the public signals from point 3 above. The speed, failure and load figures are mostly starting estimates for the tier, with a little random variation, and not live measurements. Reported outcomes (`/outcome`) update `priors`, so the quality estimates follow real results over time.
 
 **Important optimisation:** the model list is kept in memory (`_model_cache` in `app/core/database.py`) and reused for up to 60 seconds, so most requests do not have to read the database again.
 
 ### Step 4 — The Embedding Parser (Understanding the Prompt)
 
-Computers cannot compare meaning directly — they can only compare numbers. So Neural Gateway converts your prompt into an **embedding**: a long list of numbers (a vector) that captures the meaning of the text.
+Computers cannot compare meaning directly; they can only compare numbers. So Neural Gateway converts your prompt into an **embedding**: a long list of numbers (a vector) that captures the meaning of the text.
 
 - Similar sentences → similar vectors (close together in "meaning space").
 - Different topics → very different vectors.
 
-For example, "How do plants make food?" and "Explain photosynthesis" would produce vectors that are very close to each other, even though the words are different.
+For example, "How do plants make food?" and "Explain photosynthesis" would produce vectors that are close to each other, even though the words are different.
 
 How it works technically:
 
-- `get_parser()` loads a small neural network stored in ONNX format (`embedding.onnx`). ONNX is a portable, hardware-accelerated format — it runs fast on ordinary CPUs.
-- After warm-up, the parser is kept as a singleton (one shared copy in memory), so it never needs to be reloaded.
-- Your prompt goes in → `parser.encode(prompt)` → a fixed-size numeric vector comes out.
+- `get_parser()` loads the embedding model `BAAI/bge-large-en-v1.5` through `fastembed`, which runs it in ONNX format on an ordinary CPU. The model is downloaded on the first start and cached on disk.
+- The parser is loaded when the server starts and kept as a singleton (one shared copy in memory), so it isn't reloaded for each request.
+- The first 2,000 characters of your prompt go in, and a vector of 1,024 numbers comes out.
 
-Why the embedding matters for routing: each model in the registry can have a "domain embedding" — a vector describing what topics it's good at. By comparing your prompt's vector to each model's domain vector, Neural Gateway can boost the score of models that specialise in your topic (e.g., a code-focused model for programming questions).
+What the vector is used for:
 
-### Step 5 — Scoring & the Pareto Frontier
+1. **Three classifiers** (logistic regression, trained on more than 6,000 labelled example prompts) decide the kind of task (coding, summarization, chat and so on), the domain (such as legal, medical or general) and the risk level.
+2. **The 8 most similar example prompts** vote on the remaining details, such as how complex the task is and whether the answer should be checked.
+3. **A safety net** handles unusual prompts. If nothing in the examples is close to your prompt, it is treated as general chat and marked as needing a check.
+4. **Safety rules** look for words that signal danger or a sensitive area, such as self-harm, deleting databases, or legal and medical questions. They can raise the risk level, but never lower it.
 
-Now comes the first filtering stage. Suppose we have 10 models. Some are pointless choices — for example, if Model A has higher quality AND lower cost than Model B, there is never a reason to pick B. Model B is said to be **dominated**.
+After that, simple checks on the prompt and your settings finish the picture. For example, an everyday coding or writing task outside medicine, law, finance and security is set to low risk, even if the classifier was more cautious.
 
-The **Pareto frontier** is the set of models that are not dominated by anyone — the "elite" set where every model represents a genuine trade-off.
+Why this matters for routing: the kind of task, the domain and the risk level decide which models are allowed, which quality scores count, and how much weight cost gets against quality.
+
+### Step 5 — Filtering, Quality & the Pareto Frontier
+
+Now the list of models gets shorter, in four moves.
+
+**1. Can the model do it?** A model is removed if it isn't available, lacks something the task needs (such as image input, JSON mode or web search), can't read enough text at once, or would break your cost or time limit. By default, a model without enough evidence behind its scores is removed too.
+
+**2. Is the model allowed to do it?** Policy rules come next. Legal and high-risk tasks may only use Frontier models. A request for attack code is refused.
+
+If either check leaves no model, or the request is refused, the router abstains: it returns no pick, and the reason.
+
+**3. How good is the model at this task?** Each remaining model gets a contextual quality score from 0 to 1. It mixes what is known about the model overall, about this kind of task and about this domain, and then adjusts the result for how the model is running (speed, failures and load).
+
+**4. Is another model simply better?** If Model A is better than Model B on quality AND on cost, and no worse on anything else, there is no reason to pick B. Model B is said to be **dominated**.
+
+The **Pareto frontier** is the set of models that are not dominated by anyone: a shortlist where every model is a genuine trade-off.
 
 ```python
-elite = pareto_frontier(
-    models,
-    key_funcs=[lambda m: m["quality"], lambda m: -m["cost"]]
-)
+frontier = pareto_frontier(enriched, eps=0.02)
 ```
+
+It compares five measures: quality, cost, speed, reliability and how the model is running. Differences smaller than the margin (`eps`) are ignored, so that a tiny difference doesn't knock a model out. If fewer than three models are left, the next best on quality are added back, so that there is always something to compare.
 
 A simple analogy: imagine shopping for a laptop. If Laptop X is both faster AND cheaper than Laptop Y, you'd never buy Y. The Pareto frontier is the shortlist of laptops where every option makes sense for someone.
 
-After the frontier is built, each surviving model gets a contextual quality score — its base quality, adjusted by how well its speciality matches your prompt's embedding (from Step 4).
-
 **Optimisation note:** the first version made a full copy (`deepcopy`) of every model's record while scoring, and compared the models pair by pair in Python loops. The current version avoids the full copies and compares all the models at once with NumPy. Section 6 shows how much time this saves.
 
-### Step 6 — Thompson Sampling & Monte-Carlo Simulation
+### Step 6 — Utility Score & Monte-Carlo Simulation
 
-This is the heart of Neural Gateway. Even after Pareto filtering, we still have several elite models. Which one to pick?
+This is the heart of Neural Gateway. Even after the Pareto filter, there are still several good models. Which one to pick?
 
-**The problem:** a model's quality score (e.g., 0.94) is an average. On any single request, the real quality might be a bit higher or a bit lower. There is uncertainty.
+**First, the utility score.** Each model gets one number that adds up what is good about it and takes away what is bad, with weights that depend on the task. Section 5 shows the formula. The model with the highest utility is the pick.
 
-Thompson Sampling handles uncertainty by simulating many possible worlds:
+**Then, the doubt.** A model's quality score (e.g., 0.86) is an estimate. On any single request, the real quality might be a bit higher or a bit lower. Thompson Sampling handles this uncertainty by simulating many possible worlds:
 
-1. **Set a deterministic random seed.** The seed is computed from a hash of the model IDs plus the prompt. This means the same prompt with the same models always produces the same result — the routing is reproducible, not randomly different each time.
+1. **Set a deterministic random seed.** The seed is computed from a hash of the model names, the kind of task, the domain and the prompt. The same prompt with the same model data always gives the same result, so a decision can be repeated and checked.
 
-2. **Run ~1,500 simulation rounds.** In each round:
-   - **Jitter the quality.** For each elite model, draw a random quality sample from a normal distribution centred on its average quality: `q ~ N(mean_quality, variance)`.
-   - **Compute utility.** Combine the jittered quality with the model's cost and latency using a weighted formula: `utility = (how good) − (how expensive) − (how slow)`.
+2. **Run 1,500 simulation rounds.** In each round:
+   - **Draw a quality.** For each shortlisted model, draw a random quality from a **Beta distribution** centred on its quality score. The less the system knows about the model, the wider the spread.
+   - **Shake the other measures a little.** Cost, reliability and running condition get a very small random change.
    - **Record the winner.** The model with the highest utility in this round gets one "win."
 
-3. **Count the wins.** After 1,500 rounds, you get a win distribution, e.g.:
+3. **Count the wins.** After 1,500 rounds, you get the share of wins for each model. For example, with made-up numbers:
    ```
-   gpt-4-turbo : 1,065 wins  (71%)
-   gpt-3.5     :   435 wins  (29%)
+   Model A : 1,065 wins  (71%)
+   Model B :   435 wins  (29%)
    ```
 
-A simple analogy: instead of asking "which runner is faster on average?", you simulate 1,500 races where each runner has good days and bad days. The runner who wins the most races is your safest bet.
+A simple analogy: instead of asking "which runner is faster on average?", you simulate 1,500 races where each runner has good days and bad days. If your runner wins most of those races, you can be sure about your choice. If the wins are spread out, it was a close call.
 
 **Optimisation note:** the first version ran the 1,500 rounds one by one in a Python loop. The current version draws and scores all 1,500 rounds in one go with NumPy. Every request still gets all 1,500 rounds.
 
 ### Step 7 — Confidence Estimation & Final Model Selection
 
-The simulation produces two outputs:
+The simulation returns its results as a dictionary:
 
 ```python
-best_model_id, confidence_score = estimate_confidence(elite, prompt_embedding)
+confidence_data = estimate_confidence(scored, task, effective_profile)
+# win_probabilities, top_model, top_confidence, margin, n_simulations, ...
 ```
 
-- **`best_model_id`** — the model that won the most simulations (e.g., `"gpt-4-turbo"`).
-- **`confidence_score`** — the win percentage as a number from 0 to 1. A score of 0.71 means "in 71% of simulated scenarios, this model was the best choice."
+The **confidence** of a decision is the share of rounds that the picked model won. A confidence of 0.71 means "in 71% of simulated scenarios, this model was the best choice."
 
 Why report confidence at all? Because it's honest and useful:
-- High confidence (e.g., 0.90) → the choice was obvious; one model clearly dominated.
-- Low confidence (e.g., 0.52) → it was nearly a coin flip; two models were almost equally good.
+
+- High confidence (e.g., 0.90) → the choice was obvious; one model was clearly ahead.
+- Low confidence (e.g., 0.30) → it was a close call between several good models. With a long shortlist the wins are spread over many models, so this is common.
+
+**What happens when confidence is low:** the router still returns its best pick, and flags it for a person to check (`escalate_to_human` is true). By default this happens below 0.55, or below 0.75 for a high-risk task. The flag is also set when the parser wasn't sure what kind of task it was. Low confidence alone never makes the router abstain.
+
+**A shortcut for easy tasks:** if the task is simple and low-risk, and a small, cheap model such as Llama 3.1 8B is available, the router picks that model first and keeps the best-scoring other models as backups. This is called a **cascade**. Its confidence is shown as at least 0.70, whatever its share of wins.
+
+**The plan:** the final decision is a plan with the picked model, up to three backup models, up to two models that could check the answer, and the expected time and cost. For a task with several stages (e.g., read a document, then summarise it), the plan can name a different model for each stage. If the finished plan would break your cost or time limit, the router abstains.
 
 ### Step 8 — Calling the Chosen LLM
 
-Now Neural Gateway actually asks the winning model to answer your prompt.
-
-For cloud models (OpenAI-compatible):
+When you press "Generate with Selected Model", the screen sends your prompt to `/execute`, together with your OpenRouter key. The server routes the prompt again, and then asks the model it picked for the answer:
 
 ```python
-client = openai.ChatCompletion(api_key=request.api_key, model=selected_model["id"])
-response = client.create(messages=[{"role": "user", "content": request.prompt}])
+resp = await client.post(
+    "https://openrouter.ai/api/v1/chat/completions",
+    headers={"Authorization": f"Bearer {x_openrouter_key}"},
+    json={"model": model_name, "messages": [{"role": "user", "content": payload.prompt}]},
+)
+return resp.json()["choices"][0]["message"]["content"]
 ```
 
-Your API key (from Step 2) is used here — Neural Gateway never uses its own key, and never stores yours.
-
-For local models (e.g., LLaMA via `llama_cpp`): Neural Gateway spawns a subprocess on your machine and streams the generated tokens back — no internet or API key needed.
-
-Post-processing — before the answer is returned, Neural Gateway:
-- Extracts the raw text: `response["choices"][0]["message"]["content"]`.
-- Trims extra whitespace.
-- Optionally runs a safety filter (`sanitize_output`).
-- Attaches metadata: which model answered, how long it took, and the confidence score.
+- Every model is called through OpenRouter, so one key is enough for all of them. Models on your own computer are not supported.
+- The whole answer comes back at once. The server waits up to 60 seconds for it.
+- In a cascade, the cheap model answers first. For a coding task the server checks that the answer is valid Python, and for a JSON task that it is valid JSON. If the check fails, the first backup model answers instead. Other tasks have no such check.
+- `/execute` asks one model for the whole answer. It can't run a plan with several stages yet, so such a plan is only a recommendation.
 
 ### Step 9 — Packaging the Response & Showing the Result
 
-The server sends a final JSON payload back to the browser:
+`/route` sends back the decision. Shortened, with made-up numbers, it looks like this:
 
 ```json
 {
-  "model_id": "gpt-4-turbo",
-  "confidence": 0.71,
-  "latency_ms": 842,
-  "generated_text": "Photosynthesis is the process by which plants...",
-  "debug": {
-    "wins_distribution": { "gpt-4-turbo": 1065, "gpt-3.5": 435 },
-    "pareto_elite": ["gpt-4-turbo", "claude-2"]
-  }
+  "abstain": false,
+  "escalate_to_human": false,
+  "selected_plan": {
+    "plan_type": "single_model",
+    "selected_model": "provider/model-a",
+    "fallback_models": ["provider/model-b", "provider/model-c"],
+    "verifier_models": [],
+    "expected_latency_ms": 2150.4,
+    "expected_cost_usd": 0.0012,
+    "expected_quality": 0.84,
+    "confidence": 0.71
+  },
+  "decision_record": { "status": "routed", "task_summary": {}, "pipeline_trace": {} },
+  "summary_text": "=== Neural Gateway Decision === ..."
 }
 ```
 
 | Field | Meaning |
 |---|---|
-| `model_id` | Which model actually answered you. |
+| `abstain` | True if no model was picked. |
+| `escalate_to_human` | True if a person should check the decision. |
+| `selected_plan` | The picked model, its backups, and the expected time, cost and quality. |
 | `confidence` | How sure Neural Gateway was about this choice (0–1). |
-| `latency_ms` | Total time taken, in milliseconds. |
-| `generated_text` | The actual answer to your prompt. |
-| `debug.wins_distribution` | Raw simulation results — how many rounds each model won. |
-| `debug.pareto_elite` | Which models survived the Pareto filter. |
+| `decision_record` | The full story: what the parser understood, and how many models were left after each filter. |
+| `summary_text` | The same decision as plain text. |
 
-The UI then displays the answer text, shows a small badge with the winning model's name, and logs the latency for diagnostics.
+`/execute` sends back the answer:
+
+```json
+{
+  "status": "success",
+  "model_used": "provider/model-a",
+  "cascaded": false,
+  "response": "Photosynthesis is the process by which plants..."
+}
+```
+
+`cascaded` is true if the cheap model's answer failed its check and a backup model answered.
+
+The screen shows the picked model, the confidence, the expected time and cost, what the parser understood, and how many models were left after each filter. The full JSON is one click away. The answer appears below it after you generate it.
 
 ---
 
@@ -253,30 +319,40 @@ The UI then displays the answer text, shows a small badge with the winning model
 
 ### Pareto Dominance (the filter)
 
-Model A **dominates** Model B if:
-- A's quality ≥ B's quality, AND
-- A's cost ≤ B's cost, AND
-- A is strictly better on at least one of the two.
+Every model is described by five measures: quality, cost, speed, reliability and how it is running. Model A **dominates** Model B if:
 
-Every dominated model is removed. What remains is the frontier — the models where improving one metric requires sacrificing another.
+- A is at least as good as B on all five, within a small margin, AND
+- A is better than B by more than that margin on at least one of them.
+
+The margin is 0.02 on the 0–1 scale, and 0.003 for cost. Every dominated model is removed. What remains is the frontier: the models where improving one measure means giving up some of another.
 
 ### The Utility Function (the score)
 
-For each simulation round, every model gets a utility score:
+Each model gets a utility score made of seven parts:
 
-$$U = w_q \cdot q_{\text{jittered}} - w_c \cdot \text{cost} - w_l \cdot \text{latency}$$
+$$U = w_q Q - w_u N - w_c C + w_l L + w_r R + w_s S + w_h H$$
 
-Where:
-- $q_{\text{jittered}}$ is the randomly perturbed quality for this round.
-- $w_q, w_c, w_l$ are weights that decide how much you care about quality vs. cost vs. speed.
+Each part is scaled from 0 to 1 across the models being compared:
 
-### Why Add Random Noise (Jitter)?
+| Part | Meaning | Weight in the "balanced" profile |
+|---|---|---|
+| $Q$ | Quality for this task | 0.30 |
+| $N$ | How uncertain that quality is (counts against the model) | 0.10 |
+| $C$ | Cost (counts against the model) | 0.30 |
+| $L$ | Speed | 0.10 |
+| $R$ | Reliability | 0.10 |
+| $S$ | How suitable the model is for the risk and domain | 0.05 |
+| $H$ | How the model is running (delays, failures, load) | 0.05 |
 
-Because real model performance varies. If you always trusted the fixed average scores, you'd always pick the same model and never account for the possibility that a cheaper model might be just as good for this particular prompt. The jitter forces the system to consider "what if the underdog performs well today?" — which is exactly the exploration behaviour Thompson Sampling is famous for.
+The weights change with the task. High-risk tasks care much less about cost and more about reliability and safety. Simple chat cares most about cost. Coding, research and several other kinds of work have their own profiles, all in `WEIGHT_PROFILES` in `app/core/scoring.py`.
+
+### Why Add Random Noise?
+
+Because real model performance varies, and the quality scores are only estimates. The fixed scores alone would say which model is ahead, but not whether it is far ahead or only just. The random draws ask "what if the underdog performs well today?" many times over, and the answer is the confidence.
 
 ### Why a Deterministic Seed?
 
-Pure randomness would mean the same prompt could route to different models on different tries, making debugging a nightmare. By seeding the random generator with `hash(sorted(model_ids) + prompt_hash)`, the "randomness" is repeatable: same prompt + same model list = same decision, every time.
+Pure randomness would mean the same prompt could get a different confidence on different tries, making debugging a nightmare. The random generator is seeded with a hash of the sorted model names, the kind of task, the domain and the prompt. So the "randomness" is repeatable: the same prompt with the same model data gives the same decision and the same confidence. The model data itself can change, for example when the server restarts and fetches the models again, or when outcomes are reported.
 
 ---
 
@@ -312,15 +388,26 @@ The scoring code was rewritten on 16 July 2026. Three things changed:
 
 ## 7. Configuration — Every Setting Explained
 
-| Setting | Location | Default | What It Does |
-|---|---|---|---|
-| `MAX_SIMULATIONS` | `app/config.py` | 1500 | Number of Monte-Carlo rounds. More = more precise, slower. |
-| `CACHE_TTL_SECONDS` | `app/config.py` | 300 | How long the model registry cache lives before reloading. |
-| `USE_THOMPSON` | `app/config.py` | True | If False, falls back to a simple weighted quality-minus-cost score (faster, less robust). |
-| `DEFAULT_API_KEY` | `.env` | — | Optional key for local testing only. Never used in production. |
-| Model definitions | `models/*.json` | — | Add/remove models by adding/removing JSON files. |
+These settings go in a `.env` file or in the environment. All of them are optional.
 
-Adding a new model is as simple as dropping a new JSON file into `models/` and restarting the server (or hitting the `/reload` endpoint).
+| Setting | Default | What It Does |
+|---|---|---|
+| `NEURAL_GATEWAY_ALLOWED_PROVIDERS` | not set | Only route to these providers, e.g. `OpenAI,Anthropic`. A single request can set its own list. |
+| `NEURAL_GATEWAY_ESCALATE_THRESHOLD` | 0.55 | Below this confidence, the pick is flagged for a person to check. |
+| `NEURAL_GATEWAY_HIGH_THRESHOLD` | 0.75 | The same, for high-risk tasks. |
+| `NEURAL_GATEWAY_ABSTAIN_THRESHOLD` | 0.40 | A lower line that also only flags the pick, despite its name. |
+| `NEURAL_GATEWAY_PARSER_ESCALATE_THRESHOLD` | 0.65 | Flag the pick when the parser is less sure than this about the kind of task. |
+| `NEURAL_GATEWAY_REQUIRE_MEASURED_EVIDENCE` | true | Only pick models that have enough evidence behind their scores. |
+| `NEURAL_GATEWAY_ADMIN_API_KEY` | not set | The key for adding and deleting models and reporting outcomes. Without it, those actions are switched off. |
+| `NEURAL_GATEWAY_ALLOW_SERVER_FILE_PATHS` | false | Whether a request may name files on the server for the router to inspect. |
+| `NEURAL_GATEWAY_CORS_ORIGINS` | `http://localhost:8501,http://127.0.0.1:8501` | Which web pages may call the API from a browser. |
+| `NEURAL_GATEWAY_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | The small embedding model that recognises business domains (CRM, HR, projects and accounts). The main parser's model is set in `embedding_parser.py`. |
+| `NEURAL_GATEWAY_DB_PATH` | `neural_gateway_registry.db` | Where the registry database is kept. |
+| `NEURAL_GATEWAY_API_URL` | `http://127.0.0.1:8000` | Where the screen (`frontend.py`) finds the backend. |
+
+Two values are set in the code rather than in `.env`: the 1,500 simulation rounds (`n_sim` in `app/core/scoring.py`) and the 60 seconds the model list is kept in memory (`_MODEL_CACHE_TTL` in `app/core/database.py`).
+
+New OpenRouter models are added by themselves each time the server starts. To add or change one by hand, send its record to `POST /models` with the admin key. It can be used from the next request on, with no restart. Unless `NEURAL_GATEWAY_REQUIRE_MEASURED_EVIDENCE` is false, the record must also mark the model as ready to pick (`"evidence": {"eligible_for_auto_route": true}`).
 
 ---
 
@@ -328,19 +415,25 @@ Adding a new model is as simple as dropping a new JSON file into `models/` and r
 
 | Term | Simple Meaning |
 |---|---|
-| LLM | Large Language Model — an AI that reads and writes text (GPT-4, Claude, LLaMA). |
+| LLM | Large Language Model — an AI that reads and writes text (GPT, Claude, Llama). |
 | FastAPI | A Python framework for building fast web servers/APIs. |
 | Endpoint | A web address the server listens on, like `/route`. |
 | API Key | A secret password that proves you're allowed to use a paid AI service. |
+| OpenRouter | A service that gives access to models from many companies with one key. |
+| Registry | The database of models that the router can choose from. |
 | Embedding | A list of numbers that represents the meaning of a piece of text. |
 | ONNX | A portable file format for neural networks that runs fast on normal CPUs. |
-| Pareto Frontier | The shortlist of options where nothing is strictly better on all counts. |
-| Dominated | An option that is worse than another option in every way — safe to discard. |
-| Monte-Carlo Simulation | Answering "what's likely to happen?" by running thousands of quick randomised trials. |
-| Thompson Sampling | A strategy that picks options based on how often they win randomised trials — balancing "exploit what's known" and "explore what's uncertain." |
-| Utility | A single combined score: benefit (quality) minus penalties (cost, slowness). |
-| Jitter | Small random noise added to a value to simulate real-world variation. |
-| Confidence Score | The percentage of simulations where the chosen model was the winner. |
+| Logistic Regression | A simple, fast method that learns from labelled examples to sort things into groups. |
+| Pareto Frontier | The shortlist of options where nothing else is better on all counts. |
+| Dominated | An option that another option beats: at least as good on everything, and clearly better on something. Safe to discard. |
+| Monte-Carlo Simulation | Answering "what's likely to happen?" by running many quick randomised trials. |
+| Thompson Sampling | Drawing random values from what you believe about each option, to see how often each one comes out best. |
+| Beta Distribution | A way to describe a belief about a number between 0 and 1, including how unsure you are. |
+| Utility | A single combined score: what is good about a model minus what is bad about it. |
+| Confidence Score | The percentage of simulations that the chosen model won. |
+| Abstain | Return no model, because none is suitable or the request isn't allowed. |
+| Escalate | Flag the decision for a person to check. |
+| Cascade | Try a cheap model first, and use a backup model if the answer fails a check. |
 | Latency | How long a request takes, usually measured in milliseconds. |
 | Singleton / Cache | Keeping one shared copy of something expensive in memory instead of rebuilding it repeatedly. |
 | Deterministic Seed | A fixed starting point for the random generator, so "random" results are repeatable. |
@@ -352,11 +445,13 @@ Adding a new model is as simple as dropping a new JSON file into `models/` and r
 
 | Question | Answer |
 |---|---|
-| Do I need an API key for every model? | Yes, for cloud models. Your key is forwarded to the chosen provider and never stored. Local models need no key. |
-| Can I disable Thompson Sampling? | Yes — set `USE_THOMPSON = False` in `app/config.py`. The router then uses a simple weighted quality-vs-cost score. |
-| How do I add a new model? | Drop a JSON file into `models/` and restart the server (or call the `/reload` endpoint). |
-| Is routing deterministic? | Yes. The random seed is derived from the prompt and model list, so the same input always picks the same model. |
-| Why did my request get a 401 error? | The API key field was empty or contained only spaces. Paste a valid key and try again. |
-| What hardware do I need? | Any modern CPU (Intel i5 / Ryzen 5 or better). A GPU can roughly double embedding speed but is not required. |
-| Does Neural Gateway make the AI smarter? | No — it doesn't change any model. It just makes sure your prompt goes to the most suitable model, saving money and often improving answers. |
-| What happens if two models are nearly tied? | The winner is still picked, but the confidence score will be low (near 0.5), telling you the choice was close. |
+| Do I need an API key for every model? | No. One OpenRouter key covers all of them, and you only need it to generate an answer. Routing needs no key. Your key goes to OpenRouter and is not saved. |
+| Can I turn the simulation off? | No, there is no setting for it. It adds very little time (see Section 6). |
+| How do I add a new model? | New OpenRouter models arrive by themselves when the server starts. To add one by hand, send it to `POST /models` with the admin key. |
+| Is routing deterministic? | Yes, as long as the model data stays the same. The random seed comes from the prompt, the kind of task, the domain and the model names. |
+| Why did my request get a 401 error? | The admin key was wrong. Adding or deleting models and reporting outcomes need it. |
+| Why did `/execute` answer with a 422 error? | The OpenRouter key is missing from the request, or a field has the wrong shape. |
+| Why was no model picked? | No model met all your limits, or the request isn't allowed. The reason is in `decision_record`. Raising the cost or time limit often helps. |
+| What hardware do I need? | An ordinary computer. The embedding models run on the CPU, so no GPU is needed. |
+| Does Neural Gateway make the AI smarter? | No — it doesn't change any model. It tries to send your prompt to the most suitable one. |
+| What happens if two models are nearly tied? | The one with the higher utility score is still picked, but the confidence will be low (near 0.5 or less), and below 0.55 the pick is flagged for a person to check. |

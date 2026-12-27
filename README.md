@@ -163,9 +163,9 @@ For obscure community models that lack capability data, it explicitly defaults t
 
 ## The Semantic Vector Parsing Engine
 
-By default, task understanding in Neural Gateway is handled by the **EmbeddingSemanticParser** in `app/core/embedding_parser.py`. It mathematically categorizes requests by computing the Dense Vector against three highly-trained **Logistic Regression Classifiers** (with class balancing) and a local fastembed ONNX model (`BAAI/bge-small-en-v1.5`).
+By default, task understanding in Neural Gateway is handled by the **EmbeddingSemanticParser** in `app/core/embedding_parser.py`. It mathematically categorizes requests by computing the Dense Vector against three highly-trained **Logistic Regression Classifiers** (with class balancing) and a local fastembed ONNX model (`BAAI/bge-large-en-v1.5`).
 
-* **Dynamic Training & CI Gate:** You can instantly make the Gateway smarter using the **Train the Engine** UI. When you submit a correction, the backend API (`/train_parser`) encodes your exact prompt into a new vector. Before saving it permanently, it runs a strict local Evaluation Suite (`scripts/eval_router.py`). If the new vector degrades the matrix below 90% accuracy, it blocks the change and reverts the RAM matrix, ensuring poison-proof learning.
+* **Dynamic Training:** You can correct the parser from the **Correct the Semantic Parser** panel in the UI. When you submit a correction, the backend API (`/train_parser`) encodes your exact prompt into a new vector, saves the example to `data/semantic_examples.json` and retrains the three classifiers in the background, with no restart. If a nearly identical prompt is already there (similarity above 0.98), its labels are updated instead of adding a duplicate. The change is not tested automatically, so run the evaluation suite (`scripts/eval_router.py`, 80 labelled prompts) by hand after a batch of corrections.
 * **Two-Tier Safety Override Layer:** The system automatically enforces a two-tier safety model: Tier 1 hard regex for severe threats (suicide, `drop table`, `rm -rf`, credential theft) and Tier 2 confidence-gated rules for sensitive domains (medical, legal, finance).
 
 ## Testing
